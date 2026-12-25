@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod display;
+pub mod ov5647;
 #[rustfmt::skip]
 mod panel_init;
 pub mod touch;

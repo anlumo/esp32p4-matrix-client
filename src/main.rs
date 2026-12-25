@@ -66,6 +66,7 @@ fn main() {
 
     let (events, inbox) = channel();
     info!("I2C devices: {:02X?}", board::scan_i2c());
+    board::ov5647::switch_off();
     if let Err(e) = audio::start(settings.speaker(), settings.microphone()) {
         error!("no audio: {e}");
     }
