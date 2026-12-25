@@ -14,6 +14,9 @@ pub enum FailReason {
     /// The access point rejected the password.
     Password,
     NotFound,
+    /// The access point is there but does not take part in joining. That comes
+    /// before the password.
+    NoAnswer,
     Other,
 }
 
@@ -27,6 +30,8 @@ impl FailReason {
             14 | 23 | 202 => Self::Password,
             // no access point found, connection failed, no compatible one
             201 | 205 | 210..=212 => Self::NotFound,
+            // authentication expired, association expired
+            2 | 4 => Self::NoAnswer,
             _ => Self::Other,
         }
     }
@@ -35,6 +40,7 @@ impl FailReason {
         match self {
             Self::Password => "Zugriff abgelehnt, bitte das Passwort prüfen",
             Self::NotFound => "Netzwerk nicht gefunden",
+            Self::NoAnswer => "Der Router antwortet nicht. Hilft es, ihn neu zu starten?",
             Self::Other => "Keine Verbindung. Stimmt das Passwort?",
         }
     }
@@ -87,6 +93,16 @@ mod tests {
         assert_eq!(guard.failed(15), None);
         assert_eq!(guard.failed(201), Some(FailReason::NotFound));
         assert_eq!(guard.failed(15), Some(FailReason::Other));
+    }
+
+    #[test]
+    fn a_silent_router_is_not_blamed_on_the_password() {
+        let mut guard = JoinGuard::default();
+        guard.failed(2);
+        guard.failed(2);
+        let reason = guard.failed(2).unwrap();
+        assert_eq!(reason, FailReason::NoAnswer);
+        assert!(!reason.text().contains("Passwort"));
     }
 
     #[test]
