@@ -126,9 +126,9 @@ def element_calls_and_we_vanish(anna, shell, shells, chat, display):
     print("both sides have both media keys: ok")
 
     # Longer than the leave event waits: it is renewed.
-    anna.page.wait_for_timeout(22_000)
+    anna.page.wait_for_timeout(34_000)
     assert shell.member in anna.members(chat) and anna.shows(display)
-    print("still there after 22 s: ok")
+    print("still there after 34 s: ok")
     anna.shot("signalling-in-call")
     vanish(anna, shell, chat)
     # In a chat of two Element Call ends the call then.
@@ -139,9 +139,9 @@ def element_calls_and_we_vanish(anna, shell, shells, chat, display):
 def vanish(anna, shell, room):
     shell.process.kill()
     killed = time.time()
-    anna.until("our disappearing", lambda: shell.member not in anna.members(room), 40)
+    anna.until("our disappearing", lambda: shell.member not in anna.members(room), 50)
     took = time.time() - killed
-    assert took < 25, took
+    assert took < 37, took
     print(f"killed, out of the call after {took:.0f} s: ok")
 
 

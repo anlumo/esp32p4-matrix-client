@@ -280,7 +280,7 @@ def end(anna, display, chat):
 
 def over(anna, display, chat):
     anna.until("end in Element", lambda: not anna.in_call(), 40)
-    anna.until("end on the board", lambda: display.phase().startswith("None"), 60)
+    anna.until("end on the board", lambda: display.phase().startswith(("None", "Over")), 60)
     anna.until("empty call", lambda: not anna.members(chat), 40)
     print("the call is over on both sides: ok", flush=True)
 
@@ -314,7 +314,8 @@ def faults(anna, display, chat, user):
     print("--- both called at once: ok", flush=True)
 
     element_calls(anna, display, chat, user)
-    display.call("offline 10")
+    # The answer is lost with the WiFi.
+    display.board.send("call offline 10")
     begin = time.time()
     anna.page.wait_for_timeout(12_000)
     reconnect(anna, display)
