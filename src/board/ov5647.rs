@@ -19,6 +19,7 @@ const ID: u16 = 0x5647;
 
 pub const WIDTH: usize = 1280;
 pub const HEIGHT: usize = 720;
+pub const FPS: u32 = 30;
 pub const LANES: u8 = 2;
 /// Megabits per second and lane.
 pub const LANE_RATE: i32 = 442;

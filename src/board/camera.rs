@@ -17,7 +17,7 @@ use super::check;
 use super::memory::DmaBuffer;
 use super::ov5647::{self, Sensor};
 
-pub use super::ov5647::{HEIGHT, WIDTH};
+pub use super::ov5647::{FPS, HEIGHT, WIDTH};
 
 pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 3 / 2;
 /// One is being filled, one is in use, one waits.
@@ -290,6 +290,11 @@ impl Camera {
             wait = Duration::ZERO;
         }
         frame
+    }
+
+    /// Is there a newer picture already?
+    pub fn is_waiting(&self) -> bool {
+        unsafe { uxQueueMessagesWaiting(self.pool.done.0) > 0 }
     }
 
     /// How many pictures had no buffer since the last call.

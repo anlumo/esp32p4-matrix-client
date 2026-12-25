@@ -7,18 +7,22 @@
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
 //! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs)
-//! - `camera preview SIZE X Y SECONDS`: on the screen, in sixteenths of 1280x720
+//! - `camera video SIZE KBITS PREVIEW X Y SECONDS`: sizes in sixteenths of 1280x720, 0 for
+//!   none; answers with records, see `Record`
+//! - `camera bitrate KBITS`, `camera key`: change that video, from another connection
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
 use crate::Event;
 use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
-use crate::board::video::{Preview, Video};
+use crate::board::h264::Packet;
+use crate::board::video::{Control, Encoding, Preview, Video};
 
 pub fn start_console(events: Sender<Event>) {
     std::thread::Builder::new()
@@ -92,14 +96,31 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
     Ok(())
 }
 
+/// The video that runs.
+static VIDEO: Mutex<Option<Arc<Control>>> = Mutex::new(None);
+
 fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()> {
     let mut words = line.split_whitespace();
     let what = words.next().unwrap_or("");
     let numbers: Vec<usize> = words.filter_map(|word| word.parse().ok()).collect();
+    let running = VIDEO.lock().unwrap().clone();
     match (what, numbers.as_slice()) {
-        ("photo", []) => photo(stream)?,
-        ("preview", &[size @ 1..=16, x, y, seconds]) => preview(events, size, (x, y), seconds)?,
-        _ => warn!("camera: what is {line:?}?"),
+        ("photo", []) if running.is_none() => photo(stream)?,
+        ("video", &[size, kbits, preview, x, y, seconds]) => {
+            let result = video(stream, events, (size, kbits), (preview, x, y), seconds);
+            *VIDEO.lock().unwrap() = None;
+            let _ = events.send(Event::Preview(None));
+            result?;
+        }
+        ("bitrate", &[kbits]) => running.iter().for_each(|c| {
+            info!("camera: {kbits} kbit/s from now on");
+            c.set_bitrate(kbits as u32 * 1000);
+        }),
+        ("key", []) => running.iter().for_each(|c| {
+            info!("camera: key frame, please");
+            c.request_key_frame();
+        }),
+        _ => warn!("camera: not now, or what is {line:?}?"),
     }
     Ok(())
 }
@@ -124,25 +145,96 @@ fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
     stream.write_all(&pixels)
 }
 
-fn preview(
+/// What the PC gets from a video: 16 bytes (kind, 1 for a key frame, two unused; then
+/// little endian the length, when the picture was taken and how long it took to encode,
+/// both in microseconds) and the content.
+enum Record {
+    /// 'V'
+    Video(Packet),
+    /// 'E'
+    End,
+}
+
+impl Record {
+    fn send(&self, mut stream: &TcpStream) -> std::io::Result<()> {
+        let (kind, key, content, captured, delay) = match self {
+            Self::Video(packet) => (
+                b'V',
+                packet.key,
+                packet.data.as_slice(),
+                packet.captured as u32,
+                (packet.encoded - packet.captured) as u32,
+            ),
+            Self::End => (b'E', false, &[][..], 0, 0),
+        };
+        let mut head = vec![kind, key.into(), 0, 0];
+        for number in [content.len() as u32, captured, delay] {
+            head.extend(number.to_le_bytes());
+        }
+        stream.write_all(&head)?;
+        stream.write_all(content)
+    }
+}
+
+fn video(
+    stream: &TcpStream,
     events: &Sender<Event>,
-    size: usize,
-    position: (usize, usize),
+    (size, kbits): (usize, usize),
+    (preview, x, y): (usize, usize, usize),
     seconds: usize,
 ) -> std::io::Result<()> {
-    let to_screen = events.clone();
-    let video = Video::start(Preview {
-        size,
-        position,
-        show: Box::new(move |picture| {
-            let _ = to_screen.send(Event::Preview(Some(picture)));
-        }),
-    })
-    .map_err(std::io::Error::other)?;
-    std::thread::sleep(Duration::from_secs(seconds as u64));
+    if VIDEO.lock().unwrap().is_some() || size > 16 || preview > 16 {
+        return Err(std::io::Error::other("not now or not this size"));
+    }
+    // A second of video. When the network is slower, packets are left out until the next
+    // key frame, as in a call.
+    let (packets, inbox) = sync_channel(30);
+    let control: Arc<Mutex<Option<Arc<Control>>>> = Arc::default();
+    let encoding = (size > 0).then(|| {
+        let control = control.clone();
+        let mut broken = false;
+        Encoding {
+            size,
+            bits_per_second: kbits as u32 * 1000,
+            send: Box::new(move |packet: Packet| {
+                if broken && !packet.key {
+                    return;
+                }
+                broken = matches!(packets.try_send(packet), Err(TrySendError::Full(_)));
+                if broken {
+                    warn!("camera: the network is too slow");
+                    if let Some(control) = control.lock().unwrap().as_ref() {
+                        control.request_key_frame();
+                    }
+                }
+            }),
+        }
+    });
+    let screen = (preview > 0).then(|| {
+        let events = events.clone();
+        Preview {
+            size: preview,
+            position: (x, y),
+            show: Box::new(move |picture| {
+                let _ = events.send(Event::Preview(Some(picture)));
+            }),
+        }
+    });
+    let video = Video::start(screen, encoding).map_err(std::io::Error::other)?;
+    *control.lock().unwrap() = Some(video.control.clone());
+    *VIDEO.lock().unwrap() = Some(video.control.clone());
+
+    let end = Instant::now() + Duration::from_secs(seconds as u64);
+    while Instant::now() < end {
+        match inbox.recv_timeout(Duration::from_millis(200)) {
+            Ok(packet) => Record::Video(packet).send(stream)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            // No encoder.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
     drop(video);
-    let _ = events.send(Event::Preview(None));
-    Ok(())
+    Record::End.send(stream)
 }
 
 /// Fetch a page twice with the client's HTTP, to test certificates, redirections

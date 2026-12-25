@@ -107,6 +107,22 @@ impl Ppa {
         Some(self.run(&job))
     }
 
+    /// A smaller picture in the format of the camera. `to` may have more lines.
+    pub fn shrink(
+        &self,
+        from: Yuv,
+        to: &mut DmaBuffer,
+        (width, lines): (usize, usize),
+    ) -> Result<(), EspError> {
+        let mut job = job(from, width);
+        job.out.buffer = to.start().cast();
+        job.out.buffer_size = to.len() as u32;
+        job.out.pic_w = width as u32;
+        job.out.pic_h = lines as u32;
+        job.out.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_YUV420;
+        self.run(&job)
+    }
+
     fn run(&self, job: &ppa_srm_oper_config_t) -> Result<(), EspError> {
         check(unsafe { ppa_do_scale_rotate_mirror(self.0, job) }, "PPA")
     }

@@ -7,13 +7,15 @@
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
   remote.py <ip> photo <file.png>      picture of the camera
-  remote.py <ip> camera preview <size> <x> <y> <seconds>
-                                       on the screen, in sixteenths of 1280x720
+  remote.py <ip> video <file.h264> <size> <kbit/s> <preview> <x> <y> <seconds>
+                                       sizes in sixteenths of 1280x720, 0 for none
+  remote.py <ip> camera <command>      `bitrate <kbit/s>` or `key`, while a video runs
 
 The camera shows a private room: do not put its pictures into the repository.
 Needs Pillow for `shot`, and ffmpeg for `photo`.
 """
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -77,6 +79,19 @@ class Board:
         subprocess.run([*ffmpeg, path], input=planes, check=True)
         print(state.strip())
 
+    def video(self, path, *numbers):
+        """Next to the packets a .txt with one line each: kind, bytes, times."""
+        self.send("camera video " + " ".join(numbers))
+        with open(path, "wb") as clip, open(path + ".txt", "w") as log:
+            while True:
+                kind, key, length, taken, delay = struct.unpack("<cB2xIII", self.receive(16))
+                content = self.receive(length)
+                if kind == b"V":
+                    clip.write(content)
+                    log.write(f"{'key' if key else 'p'} {length} {taken} {delay}\n")
+                else:
+                    break
+
     def drag(self, x0, y0, x1, y1, ms=300):
         steps = max(2, int(ms) // 15)
         for i in range(steps + 1):
@@ -120,7 +135,7 @@ if __name__ == "__main__":
         board.send(f"get {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
-    elif what in ("shot", "type", "photo"):
+    elif what in ("shot", "type", "photo", "video"):
         getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))
