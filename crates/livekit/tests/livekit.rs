@@ -1,0 +1,194 @@
+//! Two of our clients in a room of the test server, without Matrix.
+//!
+//!   ../testserver/up.sh
+//!   cargo test -p p4m-livekit --features pc --test livekit -- --ignored
+
+use std::path::Path;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
+use p4m_livekit::pc::Call;
+use p4m_livekit::session::{Event, Kind, Session, Side, Track};
+use p4m_livekit::signal::End;
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+fn env(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver/data/env");
+    let env = std::fs::read_to_string(path).expect("start testserver/up.sh first");
+    let mut lines = env.lines().filter_map(|l| l.split_once('='));
+    lines.find(|(n, _)| *n == name).unwrap().1.to_string()
+}
+
+fn token(identity: &str, video: Value) -> String {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_secs();
+    let part = |value: Value| BASE64_URL_SAFE_NO_PAD.encode(value.to_string());
+    let text = format!(
+        "{}.{}",
+        part(json!({"alg": "HS256", "typ": "JWT"})),
+        part(
+            json!({"iss": "p4m", "sub": identity, "nbf": now - 10, "exp": now + 3600, "video": video})
+        ),
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(env("LIVEKIT_SECRET").as_bytes()).unwrap();
+    mac.update(text.as_bytes());
+    let signature = BASE64_URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{text}.{signature}")
+}
+
+/// A new room. The server does not make them by itself.
+fn room(name: &str) -> String {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let room = format!("{name}{}", now.unwrap().as_nanos());
+    admin(
+        "CreateRoom",
+        json!({"name": room}),
+        json!({"roomCreate": true}),
+    );
+    room
+}
+
+fn admin(what: &str, request: Value, may: Value) {
+    let url = format!(
+        "http://{}:17880/twirp/livekit.RoomService/{what}",
+        env("HOST_IP")
+    );
+    ureq::post(url)
+        .header("authorization", format!("Bearer {}", token("", may)))
+        .content_type("application/json")
+        .send(request.to_string())
+        .unwrap();
+}
+
+struct Client {
+    call: Call,
+    events: Receiver<Event>,
+}
+
+impl Client {
+    fn join(room: &str, name: &str, prepare: impl FnOnce(&mut Session)) -> Self {
+        let token = token(
+            name,
+            json!({"room": room, "roomJoin": true, "canPublish": true, "canSubscribe": true}),
+        );
+        let server = format!("ws://{}:17880", env("HOST_IP"));
+        let mut session = Session::new(&server, &token, false, Instant::now());
+        prepare(&mut session);
+        let (sender, events) = channel();
+        let call = Call::start(session, move |_, event| {
+            let _ = sender.send(event);
+        });
+        Self { call, events }
+    }
+
+    /// Wait for an event for which `pick` returns something.
+    fn until<T>(&self, what: &str, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(20);
+        while let Ok(event) = self.events.recv_timeout(end - Instant::now()) {
+            if let Some(found) = pick(event) {
+                return found;
+            }
+        }
+        panic!("no {what}");
+    }
+
+    fn until_up(&self, side: Side) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            let (sender, up) = channel();
+            self.call.with(move |s, _| {
+                let _ = sender.send(s.is_up(side));
+            });
+            if up.recv().expect("the call is over") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{side:?} does not get through");
+    }
+
+    fn until_event(&self, event: &Event) {
+        self.until(&format!("{event:?}"), |e| (e == *event).then_some(()));
+    }
+
+    fn track(&self, kind: Kind) -> Track {
+        self.until("track", |e| match e {
+            Event::Track(track) if track.kind == kind => Some(track),
+            _ => None,
+        })
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_wrong_token_is_refused() {
+    let server = format!("ws://{}:17880", env("HOST_IP"));
+    let session = Session::new(&server, "x.y.z", false, Instant::now());
+    let (sender, events) = channel();
+    let _call = Call::start(session, move |_, event| sender.send(event).unwrap());
+    let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(event, Event::Ended(End::Refused));
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn tracks_come_and_go() {
+    let room = room("tracks");
+    let anna = Client::join(&room, "anna", |_| {});
+    anna.until_event(&Event::Connected);
+    let ben = Client::join(&room, "ben", |s| s.publish(Kind::Audio, (0, 0)));
+    ben.until_event(&Event::Connected);
+    let track = anna.track(Kind::Audio);
+    assert_eq!((&*track.identity, track.muted), ("ben", false));
+
+    ben.call.with(|s, _| s.mute(Kind::Audio, true));
+    let muted = anna.track(Kind::Audio);
+    assert_eq!((&muted.id, muted.muted), (&track.id, true));
+
+    ben.call.with(|s, _| s.publish(Kind::Video, (320, 240)));
+    assert_eq!(anna.track(Kind::Video).size, (320, 240));
+
+    ben.call.with(|s, _| s.leave());
+    ben.until_event(&Event::Ended(End::Left));
+    anna.until_event(&Event::Gone { id: track.id });
+    anna.call.with(|s, _| s.leave());
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn both_connections_work_and_come_back() {
+    let room = room("connections");
+    let ben = Client::join(&room, "ben", |s| {
+        s.publish(Kind::Audio, (0, 0));
+        s.publish(Kind::Video, (320, 240));
+    });
+    let anna = Client::join(&room, "anna", |_| {});
+    let track = anna.track(Kind::Audio);
+    ben.until_up(Side::Send);
+    anna.until_up(Side::Receive);
+
+    for client in [&anna, &ben] {
+        client.call.with(|s, now| s.reconnect(true, now));
+        client.until_event(&Event::Interrupted);
+        client.until_event(&Event::Connected);
+    }
+    // A new way for the packets was looked for, so this says something.
+    std::thread::sleep(Duration::from_millis(500));
+    ben.until_up(Side::Send);
+    anna.until_up(Side::Receive);
+
+    // From the beginning. The others see somebody new.
+    ben.call.with(|s, now| s.reconnect(false, now));
+    anna.until_event(&Event::Gone { id: track.id });
+    anna.track(Kind::Audio);
+    ben.until_event(&Event::Connected);
+    ben.until_up(Side::Send);
+    for client in [anna, ben] {
+        client.call.with(|s, _| s.leave());
+        client.until_event(&Event::Ended(End::Left));
+    }
+}

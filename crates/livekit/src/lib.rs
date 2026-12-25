@@ -4,7 +4,14 @@
 //! There is no network and no clock in here. The caller owns the websocket and the UDP
 //! sockets, hands in what arrives together with the time, and sends what comes out.
 //!
-//! - [`signal::Signal`] is the conversation over the websocket.
+//! - [`session::Session`] is all of it: give it an address and a token.
+//! - [`signal::Signal`] is the conversation over the websocket. The session has one.
+//! - `pc` has a websocket and UDP for the PC.
 
+mod cert;
+#[cfg(feature = "pc")]
+pub mod pc;
+mod peer;
 pub mod proto;
+pub mod session;
 pub mod signal;

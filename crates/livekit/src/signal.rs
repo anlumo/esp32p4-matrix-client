@@ -44,6 +44,8 @@ pub enum Step {
     Connect {
         url: String,
         token: String,
+        /// We may continue where we were.
+        resume: bool,
     },
     /// Send this as one binary message.
     Send(Vec<u8>),
@@ -309,6 +311,7 @@ impl Signal {
                 self.steps.push_back(Step::Connect {
                     url: self.url(),
                     token: self.token.clone(),
+                    resume: self.sid.is_some(),
                 });
             }
             State::Opening(until) | State::Greeting(until) if now >= until => {
@@ -412,7 +415,7 @@ pub(crate) mod tests {
         let now = Instant::now();
         let mut signal = Signal::new("https://sfu.b.org/", "secret", now);
         let steps = steps(&mut signal, now);
-        let [Step::Connect { url, token }] = &steps[..] else {
+        let [Step::Connect { url, token, .. }] = &steps[..] else {
             panic!();
         };
         assert!(url.starts_with("wss://sfu.b.org/rtc?protocol="));
