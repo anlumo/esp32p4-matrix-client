@@ -3,8 +3,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::sys::{uxTaskPriorityGet, vTaskPrioritySet};
 use log::info;
 use p4m_ui::slint::platform::software_renderer::{
     MinimalSoftwareWindow, RenderingRotation, RepaintBufferType, Rgb565Pixel,
@@ -17,6 +19,7 @@ use p4m_ui::slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformErro
 use p4m_ui::{App, KeyboardInput};
 
 use crate::board::display::{Display, PANEL_H, PANEL_W};
+use crate::board::player;
 use crate::board::ppa::{Picture, Ppa, Shared};
 
 struct Board {
@@ -42,6 +45,9 @@ const LONG_PRESS_RANGE: f32 = 24.0;
 /// with it. On its own it would have the large picture scaled again each time.
 const VIDEO_MOVES: Duration = Duration::from_millis(100);
 
+/// New pictures of somebody else that got onto the glass, for tests.
+pub static VIDEO_PICTURES: AtomicU32 = AtomicU32::new(0);
+
 /// Drawing times, logged every few seconds while something moves.
 struct Stats {
     since: Instant,
@@ -62,6 +68,7 @@ pub struct Screen {
     /// The same with the video of somebody else, below the preview.
     shared: Option<Arc<Shared>>,
     shared_since: Instant,
+    shared_is_new: bool,
     ppa: Option<Ppa>,
     /// One of them is gone. Slint does not know what was below it.
     uncovered: bool,
@@ -98,6 +105,7 @@ impl Screen {
             preview: None,
             shared: None,
             shared_since: Instant::now(),
+            shared_is_new: false,
             ppa: None,
             uncovered: false,
             stats: Stats {
@@ -165,6 +173,7 @@ impl Screen {
             // An error is in the log.
             self.ppa = Ppa::new().ok();
         }
+        self.shared_is_new = picture.is_some();
         self.shared = picture;
         self.shared_since = Instant::now();
         self.window.request_redraw();
@@ -182,6 +191,13 @@ impl Screen {
     /// Bring the glass up to date. Returns how long the loop may sleep.
     pub fn update(&mut self) -> Duration {
         update_timers_and_animations();
+        // Before the decoder on the same core, or drawing would wait for it several times
+        // for each picture. It is mostly the PPA that works.
+        let priority = self.shared.is_some().then(|| unsafe {
+            let before = uxTaskPriorityGet(core::ptr::null_mut());
+            vTaskPrioritySet(core::ptr::null_mut(), u32::from(player::PRIORITY) + 1);
+            before
+        });
         let display = &mut self.display;
         let preview = self.preview.as_deref();
         let shared = self.shared.as_deref().zip(self.ppa.as_ref());
@@ -229,8 +245,14 @@ impl Screen {
                 display.show(lines);
             }
         });
+        if let Some(before) = priority {
+            unsafe { vTaskPrioritySet(core::ptr::null_mut(), before) };
+        }
         if drawn {
             self.count(drawing);
+            if core::mem::take(&mut self.shared_is_new) {
+                VIDEO_PICTURES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if self.window.has_active_animations() {
             return Duration::from_millis(1);

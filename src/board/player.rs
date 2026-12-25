@@ -18,7 +18,7 @@ use super::ppa::{Area, Shared};
 /// The decoder needs 6 KB.
 const STACK: usize = 32 * 1024;
 /// Above drawing and the Matrix client, below the sound.
-const PRIORITY: u8 = 5;
+pub const PRIORITY: u8 = 5;
 /// The screen shows one, one waits for it, one is written.
 const PICTURES: usize = 3;
 /// Half a second. If more are waiting, the decoder will not catch up.
@@ -207,7 +207,7 @@ impl core::fmt::Display for Stats {
         let each = |time: Duration, count: u32| time.as_secs_f32() * 1000.0 / count.max(1) as f32;
         write!(
             f,
-            "{} frames, {} refused, {} shown; {:.1} ms to decode, {:.1} at most, {:.1} to copy",
+            "{} frames, {} refused, {} for the screen; {:.1} ms to decode, {:.1} at most, {:.1} to copy",
             self.frames,
             self.refused,
             self.shown,

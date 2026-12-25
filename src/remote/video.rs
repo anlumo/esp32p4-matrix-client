@@ -31,6 +31,7 @@ use crate::board::load::Load;
 use crate::board::memory::{DmaBuffer, write_back};
 use crate::board::player::{Output, Player};
 use crate::board::ppa::{self, Area, Picture, Ppa};
+use crate::screen::VIDEO_PICTURES;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -168,6 +169,7 @@ fn play(
     )?;
     let own = (own > 0).then(|| OwnSide::start(events, own)).transpose()?;
     let load = Load::now();
+    let drawn = VIDEO_PICTURES.load(Ordering::Relaxed);
     let start = Instant::now();
     let mut round = start;
     while start.elapsed() < time {
@@ -192,10 +194,10 @@ fn play(
     let load = Load::now().since(&load);
     let stats = player.take_stats();
     text += &format!(
-        "{seconds:.0} s, {:.1} frames and {:.1} new pictures per second\n{stats}\n\
+        "{seconds:.0} s, {:.1} frames and {:.1} new pictures on the glass per second\n{stats}\n\
          {} key frames requested\n",
         stats.frames as f32 / seconds,
-        stats.shown as f32 / seconds,
+        (VIDEO_PICTURES.load(Ordering::Relaxed) - drawn) as f32 / seconds,
         asked.load(Ordering::Relaxed),
     );
     text += &format!("load: {load}\nwhile it ran: {}\n", super::memory());
