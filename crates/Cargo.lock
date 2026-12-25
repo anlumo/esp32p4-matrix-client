@@ -3777,6 +3777,9 @@ dependencies = [
  "log",
  "p4m-client",
  "p4m-core",
+ "p4m-livekit",
+ "p4m-rtc",
+ "p4m-sound",
  "p4m-ui",
  "ruma",
 ]
@@ -3854,9 +3857,12 @@ dependencies = [
 name = "p4m-sim"
 version = "0.1.0"
 dependencies = [
+ "log",
  "p4m-app",
  "p4m-client",
  "p4m-core",
+ "p4m-livekit",
+ "p4m-sound",
  "p4m-ui",
  "png",
  "ruma",

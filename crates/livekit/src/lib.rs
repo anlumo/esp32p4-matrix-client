@@ -7,7 +7,8 @@
 //! - [`session::Session`] is all of it: give it an address and a token.
 //! - [`crypt`] encrypts what is sent between the callers.
 //! - [`signal::Signal`] is the conversation over the websocket. The session has one.
-//! - `pc` has a websocket and UDP for the PC.
+//! - [`run::Call`] runs a session in tasks, with connections from a [`run::Net`]. `pc`
+//!   has the one for the PC.
 
 mod cert;
 pub mod crypt;
@@ -16,5 +17,6 @@ mod h264;
 pub mod pc;
 mod peer;
 pub mod proto;
+pub mod run;
 pub mod session;
 pub mod signal;

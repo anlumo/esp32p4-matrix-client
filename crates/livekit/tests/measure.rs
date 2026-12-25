@@ -11,7 +11,8 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use common::{env, picture, room, token};
-use p4m_livekit::pc::Call;
+use p4m_livekit::pc;
+use p4m_livekit::run::Call;
 use p4m_livekit::session::{Event, Kind, Session, Side};
 use serde_json::json;
 
@@ -69,7 +70,7 @@ fn join(room: &str, name: &str, prepare: impl FnOnce(&mut Session)) -> Call {
     let server = format!("ws://{}:17880", env("HOST_IP"));
     let mut session = Session::new(&server, &token(name, may), true, Instant::now());
     prepare(&mut session);
-    Call::start(session, |session, event| {
+    Call::start(pc::net(), session, |session, event| {
         if let Event::Track(track) = event
             && track.kind == Kind::Video
         {
