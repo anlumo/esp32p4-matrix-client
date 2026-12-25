@@ -2,6 +2,7 @@
 //! the sync and the sending in tasks of their own.
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -102,6 +103,9 @@ pub struct Client {
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) rooms: Mutex<BTreeMap<OwnedRoomId, Room>>,
     since: Mutex<Option<String>>,
+    /// Random, but the same if the first sync has to be tried again: then the
+    /// repeated answer is welcome.
+    first_timeout: Duration,
     /// One at a time: requests of the encryption, and encrypted messages.
     outgoing: Mutex<()>,
     pub(crate) sending: Mutex<()>,
@@ -199,6 +203,7 @@ impl Client {
             runtime,
             rooms: Default::default(),
             since: Default::default(),
+            first_timeout: Duration::from_millis(RandomState::new().hash_one(0) % 30_000),
             outgoing: Default::default(),
             sending: Default::default(),
             closed: Default::default(),
@@ -255,6 +260,10 @@ impl Client {
             request.timeout = Some(timeout);
         } else {
             request.filter = Some(filter(FIRST_PAGE).into());
+            // Has no effect here, except that Synapse does not take this for the
+            // first request before a restart and repeat its old answer. The number
+            // of one-time keys in there makes us upload more and more of them.
+            request.timeout = Some(self.first_timeout);
         }
         request.since = since;
         let response = self.api.call_with_timeout(request, timeout + TIMEOUT)?;
@@ -776,7 +785,14 @@ impl Client {
     pub(crate) fn send_outgoing(&self) -> Result<()> {
         let _outgoing = self.outgoing.lock().unwrap();
         for request in self.block(self.machine.outgoing_requests())? {
-            self.send_request(&request)?;
+            match self.send_request(&request) {
+                // Too many one-time keys on the server are no reason to stop
+                // everything else: these requests come before every message.
+                Err(Error::Server(e)) if e.code == "M_TOO_LARGE" => {
+                    warn!("our keys: {}", e.message)
+                }
+                result => result?,
+            }
         }
         Ok(())
     }

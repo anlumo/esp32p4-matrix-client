@@ -5,9 +5,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use p4m_client::api::Error;
+use p4m_client::api::{Error, Http};
 use p4m_client::client::Client;
 use p4m_client::pc::http;
 use p4m_client::room::{Body, SendState};
@@ -228,6 +229,73 @@ fn an_encrypted_room_works_and_survives_a_restart() {
     ben.logout().unwrap();
     assert!(Client::restore(http(), store(&flash)).unwrap().is_none());
     anna.logout().unwrap();
+}
+
+/// Right after a restart Synapse repeats its answer to the first sync of the last
+/// life, with the number of one-time keys from back then.
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn restarts_do_not_pile_up_keys_on_the_server() {
+    use ruma::api::client::keys::upload_keys;
+    let user = new_account("udo");
+    let (mut udo, flash) = login_with(&user, &user);
+    for _ in 0..3 {
+        drop(udo);
+        udo = Client::restore(http(), store(&flash)).unwrap().unwrap();
+        udo.sync(NO_WAIT).unwrap();
+    }
+    let answer = udo.api().call(upload_keys::v3::Request::new()).unwrap();
+    let keys: Vec<u64> = answer
+        .one_time_key_counts
+        .into_values()
+        .map(u64::from)
+        .collect();
+    assert_eq!(keys, [50]);
+    udo.logout().unwrap();
+}
+
+/// A server that has enough of our keys.
+struct FullOfKeys(Arc<dyn Http>, AtomicBool);
+
+impl Http for FullOfKeys {
+    fn send(
+        &self,
+        request: http::Request<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<http::Response<Vec<u8>>, String> {
+        if self.1.load(Ordering::Relaxed) && request.uri().path().ends_with("/keys/upload") {
+            let answer = br#"{"errcode": "M_TOO_LARGE", "error": "over the limit"}"#;
+            let answer = http::Response::builder().status(400).body(answer.to_vec());
+            return Ok(answer.unwrap());
+        }
+        self.0.send(request, timeout)
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn messages_go_out_although_the_server_refuses_more_keys() {
+    use ruma::api::client::keys::claim_keys;
+    let user = new_account("olaf");
+    let server_side = Arc::new(FullOfKeys(http(), AtomicBool::new(false)));
+    let kv = store(&MemoryFlash::new(8 << 20));
+    let olaf = Client::login(server_side.clone(), kv, &server(), &user, &user, "p4m test");
+    let olaf = olaf.unwrap();
+    olaf.sync(NO_WAIT).unwrap();
+    let (anna, _) = login("anna");
+    let id = room(&anna, &olaf, true);
+    // Olaf wants to upload new ones.
+    for _ in 0..30 {
+        let key = (olaf.device().into(), "signed_curve25519".into());
+        let keys = [(olaf.user().to_owned(), [key].into())].into();
+        anna.api().call(claim_keys::v3::Request::new(keys)).unwrap();
+    }
+    server_side.1.store(true, Ordering::Relaxed);
+    olaf.sync(NO_WAIT).unwrap();
+    olaf.send_text(&id, "trotzdem").unwrap();
+    sync_until_texts(&anna, &id, &["trotzdem"]);
+    anna.logout().unwrap();
+    olaf.logout().unwrap();
 }
 
 /// An account with a phone that is set up, and a room with a message in it.
