@@ -1,5 +1,8 @@
 //! The calls of the shell, and an example for the tasks a call needs.
 
+mod media;
+
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,7 +10,7 @@ use std::time::{Duration, Instant};
 use p4m_client::api::{Error, Result};
 use p4m_client::client::Client;
 use p4m_client::signal::Signal;
-use p4m_rtc::keys::MediaKeys;
+use p4m_rtc::keys::{MediaKeys, News};
 use p4m_rtc::member::{Intent, Member, Own, members};
 use p4m_rtc::presence::Presence;
 use p4m_rtc::ring::{self, Kind};
@@ -33,6 +36,9 @@ struct Active {
     /// The event ID of our notification.
     notification: Mutex<Option<String>>,
     over: AtomicBool,
+    /// All that came so far, for media that starts later.
+    keys: Mutex<Vec<News>>,
+    media: Mutex<Option<media::Media>>,
 }
 
 fn seen(client: &Client, room: &RoomId) -> Vec<Member> {
@@ -93,6 +99,8 @@ impl Calls {
             signals: Default::default(),
             notification: Mutex::new(notification),
             over: AtomicBool::new(false),
+            keys: Default::default(),
+            media: Default::default(),
         });
         *self.active.lock().unwrap() = Some(active.clone());
 
@@ -133,6 +141,11 @@ impl Calls {
                         key.device,
                         hash(key.key.as_bytes())
                     );
+                    let media = active.media.lock().unwrap();
+                    if let Some(media) = &*media {
+                        media.set_key(&key);
+                    }
+                    active.keys.lock().unwrap().push(key);
                 }
                 let ids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
                 if ids != before {
@@ -216,6 +229,28 @@ impl Calls {
         Ok(())
     }
 
+    /// Send and receive sound and picture in the call we are in.
+    pub fn media(&self, folder: &str) -> Result<()> {
+        let Some(active) = self.active.lock().unwrap().clone() else {
+            return Err(Error::Internal("no call".into()));
+        };
+        let own = active.presence.lock().unwrap().own().clone();
+        let (user, role) = (self.client.user(), transport::Role::Send);
+        let access =
+            transport::access(&self.client, &active.room, &own, &own.transport, user, role)?;
+        let encrypted = self.client.is_encrypted(&active.room)?;
+        // Locked, so that no key comes in between.
+        let mut media = active.media.lock().unwrap();
+        let started = media::Media::start(&access, encrypted, Path::new(folder))?;
+        for key in &*active.keys.lock().unwrap() {
+            started.set_key(key);
+        }
+        if let Some(last) = media.replace(started) {
+            last.leave();
+        }
+        Ok(())
+    }
+
     pub fn decline(&self) -> Result<()> {
         let call = self.ringing.lock().unwrap().clone();
         match call {
@@ -229,6 +264,9 @@ impl Calls {
             return Ok(());
         };
         active.over.store(true, Ordering::Relaxed);
+        if let Some(media) = active.media.lock().unwrap().take() {
+            media.leave();
+        }
         active.presence.lock().unwrap().leave()
     }
 }

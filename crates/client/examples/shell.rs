@@ -6,8 +6,9 @@
 //! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
 //! show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
 //!
-//! Calls: call <n> [ring|message], who <n>, token, decline, hangup. Media keys are
-//! printed as a hash.
+//! Calls: call <n> [ring|message], media <folder>, who <n>, token, decline, hangup.
+//! Media keys are printed as a hash. `media` sends a tone and the video `send.h264` of
+//! that folder, and writes the videos of the others into it.
 
 mod calls;
 
@@ -22,7 +23,26 @@ use p4m_client::trust::Verification;
 use p4m_core::kv::{Kv, MemoryFlash};
 use p4m_core::sas::PICTURES;
 
+/// Prints what the media has to say. The rest would look like answers of the shell.
+struct Log;
+
+impl log::Log for Log {
+    fn enabled(&self, about: &log::Metadata) -> bool {
+        about.target().starts_with("p4m_livekit")
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            println!("{}: {}", record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
+    log::set_logger(&Log).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
     let mut args = std::env::args().skip(1);
     let (user, password) = (args.next().unwrap(), args.next().unwrap());
     let env = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver/data/env");
@@ -119,6 +139,7 @@ fn run(client: &Client, calls: &calls::Calls, command: &str, rest: &str) -> Resu
         }
         ("call", Some(room)) => calls.join(&room.id, text)?,
         ("who", Some(room)) => calls.who(&room.id),
+        ("media", _) => calls.media(rest)?,
         ("token", _) => calls.token()?,
         ("decline", _) => calls.decline()?,
         ("hangup", _) => calls.hang_up()?,

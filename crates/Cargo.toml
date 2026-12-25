@@ -2,7 +2,7 @@
 # it needs the ESP-IDF target and therefore its own workspace.
 [workspace]
 resolver = "2"
-members = ["app", "client", "core", "rtc", "ui", "sim"]
+members = ["app", "client", "core", "livekit", "rtc", "ui", "sim"]
 
 [profile.dev]
 opt-level = 1
@@ -13,3 +13,4 @@ opt-level = 1
 eyeball = { path = "../vendor/eyeball" }
 matrix-sdk-common = { path = "../vendor/matrix-sdk-common" }
 matrix-sdk-crypto = { path = "../vendor/matrix-sdk-crypto" }
+str0m-rust-crypto = { path = "../vendor/str0m-rust-crypto" }

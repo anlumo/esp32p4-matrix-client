@@ -27,6 +27,7 @@ p4m-ui = { path = "crates/ui" }
 eyeball = { path = "vendor/eyeball" }
 matrix-sdk-common = { path = "vendor/matrix-sdk-common" }
 matrix-sdk-crypto = { path = "vendor/matrix-sdk-crypto" }
+str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }
 
 [build-dependencies]
 embuild = "0.33.7"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Our client in calls with Element Web: ringing, media keys, leaving. No media yet.
+"""Our client in calls with Element Web: ringing, media keys, leaving. The media is in test_media.py.
 
   ./up.sh
   (cd ../crates && cargo build -p p4m-client --features pc --example shell)
