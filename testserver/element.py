@@ -60,6 +60,8 @@ class Shell:
     """Our own client (crates/client/examples/shell.rs)."""
 
     count = 0
+    # Tests that answer requests of the pages wait with Playwright instead.
+    pause = staticmethod(time.sleep)
 
     def __init__(self, user, password):
         program = HERE.parent / "crates/target/x86_64-unknown-linux-gnu/debug/examples/shell"
@@ -86,7 +88,7 @@ class Shell:
                 if text in lines[i]:
                     self.seen = i + 1
                     return lines[i]
-            time.sleep(0.1)
+            self.pause(0.1)
         raise TimeoutError(f"no {text!r} in\n{self.log.read_text()}")
 
 

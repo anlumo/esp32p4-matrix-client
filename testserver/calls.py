@@ -1,4 +1,6 @@
 """Element Call inside of Element Web, for the tests of calls."""
+import base64
+import hashlib
 import re
 import time
 
@@ -76,6 +78,16 @@ class Caller(Element):
             return room_id;""", user)
         return room
 
+    def start_group(self, *users):
+        """A new encrypted room in which everybody may take part in calls."""
+        return self.js("""
+            const {room_id} = await client.createRoom({
+              preset: 'private_chat', name: 'Gruppe', invite: arg,
+              power_level_content_override: {events: {'org.matrix.msc3401.call.member': 0}},
+              initial_state: [{type: 'm.room.encryption', state_key: '',
+                               content: {algorithm: 'm.megolm.v1.aes-sha2'}}]});
+            return room_id;""", list(users))
+
     def join(self, room):
         self.js("await client.joinRoom(arg)", room)
 
@@ -118,9 +130,19 @@ class Caller(Element):
         except Exception:  # noqa: BLE001 - without a choice the call starts right away
             pass
 
+    def leave_lobby(self):
+        """In rooms with more people a call starts with a look at the own picture."""
+        self.call.get_by_test_id("lobby_joinCall").click(timeout=20_000)
+
     def accept(self):
         """Take the call that rings here."""
         self.page.get_by_role("alert").get_by_role("button", name="Join").click(timeout=30_000)
+
+    def decline(self):
+        self.page.get_by_role("button", name="Decline").first.click(timeout=30_000)
+
+    def in_call(self):
+        return any("element-call" in frame.url for frame in self.page.frames)
 
     def hang_up(self):
         self.call.get_by_role("button", name="End call").click(timeout=10_000)
@@ -145,6 +167,11 @@ class Caller(Element):
     def keys(self):
         """The media keys that Element Call uses, its own and those of the others."""
         return self.call_frame.evaluate("() => window.p4mKeys")
+
+    def key_hashes(self):
+        """The same as our shell prints them."""
+        keys = [base64.b64decode(key + "=" * (-len(key) % 4)) for key in self.keys()]
+        return {hashlib.sha256(key).hexdigest()[:16] for key in keys}
 
     def report(self):
         """What the pages wrote that can explain a failure."""

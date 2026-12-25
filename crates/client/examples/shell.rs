@@ -4,7 +4,12 @@
 //!   cargo run -p p4m-client --features pc --example shell -- <user> <password>
 //!
 //! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
-//! show <n>, chat <user>, trust, logout
+//! show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
+//!
+//! Calls: call <n> [ring|message], who <n>, token, decline, hangup. Media keys are
+//! printed as a hash.
+
+mod calls;
 
 use std::io::BufRead;
 use std::path::Path;
@@ -34,12 +39,13 @@ fn main() {
     let client = Arc::new(client.unwrap());
     println!("logged in as {}, {}", client.user(), client.device());
 
-    let syncing = client.clone();
-    std::thread::spawn(move || follow(&syncing));
+    let calls = Arc::new(calls::Calls::new(client.clone()));
+    let (syncing, following) = (client.clone(), calls.clone());
+    std::thread::spawn(move || follow(&syncing, &following));
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
-        if let Err(e) = run(&client, command, rest) {
+        if let Err(e) = run(&client, &calls, command, rest) {
             println!("error: {e}");
         }
         if command == "logout" {
@@ -48,7 +54,7 @@ fn main() {
     }
 }
 
-fn follow(client: &Client) {
+fn follow(client: &Client, calls: &calls::Calls) {
     let mut verification = None;
     let mut trust = None;
     loop {
@@ -56,6 +62,7 @@ fn follow(client: &Client) {
             println!("sync: {e}");
             std::thread::sleep(Duration::from_secs(1));
         }
+        calls.synced();
         let keys = client.fetch_missing_keys();
         if let Err(e) = keys.and_then(|_| client.back_up_keys()) {
             println!("backup: {e}");
@@ -77,10 +84,11 @@ fn follow(client: &Client) {
     }
 }
 
-fn run(client: &Client, command: &str, rest: &str) -> Result<()> {
+fn run(client: &Client, calls: &calls::Calls, command: &str, rest: &str) -> Result<()> {
     let rooms = client.rooms();
     let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
-    let room = number.parse().ok().and_then(|n: usize| rooms.get(n));
+    let by_number = number.parse().ok().and_then(|n: usize| rooms.get(n));
+    let room = by_number.or_else(|| rooms.iter().find(|r| r.id == number));
     match (command, room) {
         ("verify", _) => client.request_verification()?,
         ("accept", _) => client.accept_verification()?,
@@ -109,6 +117,11 @@ fn run(client: &Client, command: &str, rest: &str) -> Result<()> {
                 }
             });
         }
+        ("call", Some(room)) => calls.join(&room.id, text)?,
+        ("who", Some(room)) => calls.who(&room.id),
+        ("token", _) => calls.token()?,
+        ("decline", _) => calls.decline()?,
+        ("hangup", _) => calls.hang_up()?,
         ("logout", _) => client.logout()?,
         _ => println!("unknown command"),
     }
