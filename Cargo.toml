@@ -21,14 +21,17 @@ p4m-client = { path = "crates/client" }
 p4m-core = { path = "crates/core" }
 p4m-sound = { path = "crates/sound" }
 p4m-ui = { path = "crates/ui" }
+p4m-video = { path = "crates/video" }
 
 # Copies with small changes for the ESP32-P4, mainly 64-bit atomics from
-# `portable-atomic`. crates/Cargo.toml has the same list.
+# `portable-atomic`; vp8-decoder has assembler for the vector unit. crates/Cargo.toml has
+# the same list.
 [patch.crates-io]
 eyeball = { path = "vendor/eyeball" }
 matrix-sdk-common = { path = "vendor/matrix-sdk-common" }
 matrix-sdk-crypto = { path = "vendor/matrix-sdk-crypto" }
 str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }
+vp8-decoder = { path = "vendor/vp8-decoder" }
 
 [build-dependencies]
 embuild = "0.33.7"
