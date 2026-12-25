@@ -165,21 +165,16 @@ impl Display {
         unsafe { core::slice::from_raw_parts_mut(self.buffers[self.back], PANEL_W * PANEL_H) }
     }
 
-    /// Copy a picture into the back buffer. Returns the panel lines it covers.
-    pub fn paint(&mut self, picture: &Picture) -> Range<usize> {
-        let lines = picture.y.min(PANEL_H)..(picture.y + picture.h).min(PANEL_H);
-        let columns = picture.x.min(PANEL_W)..(picture.x + picture.w).min(PANEL_W);
-        let buffer = self.back_buffer();
-        for (line, row) in lines.clone().zip(picture.rows()) {
-            buffer[line * PANEL_W..][columns.clone()].copy_from_slice(&row[..columns.len()]);
-        }
-        lines
-    }
-
-    /// Let the PPA draw a picture into the back buffer. `changed` are the panel lines
-    /// that were drawn since the last [`Display::show`]. Those of the picture do not count,
-    /// because they are not in the cache.
-    pub fn paint_shared(&mut self, ppa: &Ppa, picture: &Shared, changed: &Range<usize>) {
+    /// Let the PPA draw videos into the back buffer, the preview on top. `changed` are the
+    /// panel lines that were drawn since the last [`Display::show`]. Afterwards all is in
+    /// the memory, so nothing is left for `show` to write back.
+    pub fn paint(
+        &mut self,
+        ppa: &Ppa,
+        shared: Option<&Shared>,
+        preview: Option<&Picture>,
+        changed: &Range<usize>,
+    ) {
         let buffer = self.back_buffer();
         if !changed.is_empty() {
             // 32 lines are whole cache lines.
@@ -190,8 +185,13 @@ impl Display {
                 core::slice::from_raw_parts(drawn.as_ptr().cast(), size_of_val(drawn))
             });
         }
-        // An error is in the log.
-        let _ = ppa.show(picture, buffer);
+        // Errors are in the log.
+        if let Some(picture) = shared {
+            let _ = ppa.show(picture, buffer);
+        }
+        if let Some(Picture { frame, covers }) = preview {
+            let _ = ppa.preview((frame.pixels(), frame.mode()), covers, buffer);
+        }
     }
 
     /// Put the back buffer on the glass. Only its panel lines `lines` were

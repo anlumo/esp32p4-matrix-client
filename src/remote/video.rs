@@ -1,18 +1,20 @@
 //! Tests of the video of the others: `video ...` on TCP port 4211, used by
-//! tools/remote.py. The camera stays off.
+//! tools/remote.py. Only `play` can switch the camera on.
 //!
 //! - `video load BYTES`, then that many bytes: a VP8 stream in an IVF file
 //! - `video bench CORE`: decodes it as fast as it can; how long the frames take, and a
 //!   checksum of all pictures
-//! - `video play CORE X Y W H SECONDS OWN`: shows it in that part of the screen, at its
-//!   own speed, again and again. If OWN is not 0, there is also what our side of a call
-//!   does, that often per second: a test picture in the place of the camera is drawn as
-//!   preview and encoded.
+//! - `video ppa`: how long the jobs of the PPA take, one after the other
+//! - `video play CORE X Y W H SECONDS OWN CAMERA`: shows it in that part of the screen, at
+//!   its own speed, again and again. If OWN is not 0, there is also what our side of a
+//!   call does, that often per second: a picture is drawn as preview and encoded. CAMERA
+//!   is the width of the camera's pictures, 640 or 1280, or 0 for coloured bars instead of
+//!   the room.
 //!
 //! Answers are a line with the kind and the length in bytes, then the bytes.
 
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,11 +28,13 @@ use p4m_video::ivf::IvfReader;
 
 use crate::Event;
 use crate::board::camera::Mode;
-use crate::board::h264::Encoder;
+use crate::board::display::{PANEL_H, PANEL_W};
 use crate::board::load::Load;
-use crate::board::memory::{DmaBuffer, write_back};
+use crate::board::memory::DmaBuffer;
+use crate::board::ov5647::Sensor;
 use crate::board::player::{Output, Player};
-use crate::board::ppa::{self, Area, Picture, Ppa};
+use crate::board::ppa::{self, Area, Ppa, Shared};
+use crate::board::video::{Encoding, Preview, Video};
 use crate::screen::VIDEO_PICTURES;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -54,10 +58,17 @@ pub fn command(
             Ok("loaded\n".into())
         }
         ("bench", &[core]) => in_task(core_number(core), bench),
-        ("play", &[core, x, y, w, h, seconds, own]) => {
+        ("ppa", []) => measure_ppa(),
+        ("play", &[core, x, y, w, h, seconds, own, camera]) => {
             let area = Area { x, y, w, h };
             let seconds = Duration::from_secs(seconds as u64);
-            let result = play(core_number(core), area, seconds, own as u32, events);
+            let result = play(
+                core_number(core),
+                area,
+                seconds,
+                (own as u32, camera),
+                events,
+            );
             let _ = events.send(Event::Shared(None));
             let _ = events.send(Event::Preview(None));
             result
@@ -147,7 +158,7 @@ fn play(
     core: Core,
     area: Area,
     time: Duration,
-    own: u32,
+    (own, camera): (u32, usize),
     events: &Sender<Event>,
 ) -> Result<String> {
     let stream = stream()?;
@@ -167,7 +178,9 @@ fn play(
             }),
         },
     )?;
-    let own = (own > 0).then(|| OwnSide::start(events, own)).transpose()?;
+    let own = (own > 0)
+        .then(|| own_side(events, own, camera))
+        .transpose()?;
     let load = Load::now();
     let drawn = VIDEO_PICTURES.load(Ordering::Relaxed);
     let start = Instant::now();
@@ -202,142 +215,86 @@ fn play(
     );
     text += &format!("load: {load}\nwhile it ran: {}\n", super::memory());
     if let Some(own) = own {
-        text += &own.stop()?;
+        let report = own.control.report.lock().unwrap();
+        text += &format!("our side, the last 10 s: {report}\n");
     }
     drop(player);
     info!("video: {text}");
     Ok(text)
 }
 
-/// What our camera causes in a call, without the camera.
-struct OwnSide {
-    stop: Arc<AtomicBool>,
-    task: std::thread::JoinHandle<Result<String>>,
+/// What our side does in a call.
+fn own_side(events: &Sender<Event>, fps: u32, camera: usize) -> Result<Video> {
+    let events = events.clone();
+    let preview = Preview {
+        size: 4,
+        position: (1080, 20),
+        show: Box::new(move |picture| {
+            let _ = events.send(Event::Preview(Some(picture)));
+        }),
+    };
+    let encoding = Encoding {
+        size: 8,
+        bits_per_second: 600_000,
+        send: Box::new(drop),
+    };
+    let video = Video::start(
+        Some(preview),
+        Some(encoding),
+        fps,
+        Some(super::mode(camera)),
+    )?;
+    if camera == 0 {
+        Sensor::find()?.show_bars()?;
+    }
+    Ok(video)
 }
 
-impl OwnSide {
-    fn start(events: &Sender<Event>, fps: u32) -> Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (events, done) = (events.clone(), stop.clone());
-        let task = std::thread::Builder::new()
-            .stack_size(16 * 1024)
-            .spawn(move || in_task(Core::Core1, move || own_side(&events, fps, &done)))?;
-        Ok(Self { stop, task })
-    }
-
-    fn stop(self) -> Result<String> {
-        self.stop.store(true, Ordering::Relaxed);
-        self.task.join().map_err(|_| "panic")?
-    }
-}
-
-/// As the camera's.
-const MODE: Mode = Mode::Large;
-const WIDTH: usize = MODE.width();
-const HEIGHT: usize = MODE.height();
-
-/// Colours with a square that moves, on its side as the camera's pictures are.
-struct TestPicture(DmaBuffer);
-
-impl TestPicture {
-    const SQUARE: usize = 128;
-
-    fn new() -> Result<Self> {
-        let mut new = Self(DmaBuffer::new(WIDTH * HEIGHT * 3 / 2)?);
-        for y in 0..HEIGHT {
-            new.draw(0..WIDTH, y, false);
-        }
-        new.0.write_back();
-        Ok(new)
-    }
-
-    fn draw(&mut self, columns: core::ops::Range<usize>, y: usize, square: bool) {
-        let row = WIDTH * 3 / 2;
-        for x in columns.step_by(2) {
-            let chroma = if y % 2 == 0 {
-                x * 160 / WIDTH
-            } else {
-                y * 160 / HEIGHT
-            };
-            let light = 40 + (x / 4 + y / 4) % 150;
-            let light = if square { 230 } else { light } as u8;
-            let to = y * row + x / 2 * 3;
-            self.0[to..to + 3].copy_from_slice(&[48 + chroma as u8, light, light]);
-        }
-    }
-
-    fn next(&mut self, number: usize) {
-        let place = |number: usize| number * 8 % (WIDTH - Self::SQUARE);
-        for (number, square) in [(number, false), (number + 1, true)] {
-            let x = place(number);
-            for y in 300..300 + Self::SQUARE {
-                self.draw(x..x + Self::SQUARE, y, square);
-            }
-        }
-        let row = WIDTH * 3 / 2;
-        write_back(&self.0[300 * row..(300 + Self::SQUARE) * row]);
-    }
-}
-
-/// As board/video.rs: a preview of 180x320, and 352x640 for the others.
-fn own_side(events: &Sender<Event>, fps: u32, stop: &AtomicBool) -> Result<String> {
+/// Alone, so what a job really takes; in a call they wait for each other and the PSRAM.
+fn measure_ppa() -> Result<String> {
+    const TIMES: u32 = 50;
     const SIZE: usize = 8;
-    let (width, height) = ppa::video_size(SIZE);
-    let mut picture = TestPicture::new()?;
-    let mut upright = DmaBuffer::new(width * height * 3 / 2)?;
-    let mut encoder = Encoder::new((width, height), fps, 600_000)?;
-    let ppa = Ppa::new()?;
-    let mut previews = Vec::new();
-    for _ in 0..3 {
-        previews.push(Arc::new(Picture::new(4, (1080, 20))?));
-    }
-    let (start, mut bytes, mut shown, mut count) = (Instant::now(), 0, 0, 0);
-    let mut last_preview = start;
-    let mut number = 0;
-    let (mut turning, mut encoding, mut drawing) = Default::default();
-    while !stop.load(Ordering::Relaxed) {
-        let period = Duration::from_secs(1) / fps;
-        let now = start.elapsed();
-        // One picture may wait, older ones are lost, as with the camera.
-        number = (number + 1).max((now.as_micros() / period.as_micros()) as u32);
-        std::thread::sleep((period * number).saturating_sub(now));
-        picture.next(count);
-        let mut begin = Instant::now();
-        let mut measure = |sum: &mut Duration| {
-            *sum += begin.elapsed();
-            begin = Instant::now();
-        };
-        ppa.turn((&picture.0, MODE), &mut upright, SIZE)?;
-        measure(&mut turning);
-        bytes += encoder.encode(&upright, 0)?.data.len();
-        measure(&mut encoding);
-        let late = start.elapsed() > period * (number + 1);
-        // The preview comes second, as in board/video.rs.
-        if !late || last_preview.elapsed() > Duration::from_millis(100) {
-            last_preview = Instant::now();
-            let drawn = previews.iter_mut().find_map(|preview| {
-                Some(
-                    ppa.draw((&picture.0, MODE), preview)?
-                        .map(|()| preview.clone()),
-                )
-            });
-            if let Some(preview) = drawn {
-                shown += 1;
-                let _ = events.send(Event::Preview(Some(preview?)));
-                measure(&mut drawing);
-            }
+    let mut text = String::new();
+    let mut measure = |what: &str, job: &mut dyn FnMut() -> Result<()>| {
+        let start = Instant::now();
+        for _ in 0..TIMES {
+            job()?;
         }
-        count += 1;
+        let each = start.elapsed().as_secs_f32() * 1000.0 / TIMES as f32;
+        text += &format!("{each:5.2} ms {what}\n");
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let ppa = Ppa::new()?;
+    let (width, height) = ppa::video_size(SIZE);
+    let mut upright = DmaBuffer::new(width * height * 3 / 2)?;
+    let mut glass = DmaBuffer::new(PANEL_W * PANEL_H * 2)?;
+    // SAFETY: aligned, and any bits are a pixel.
+    let glass = unsafe { glass.align_to_mut::<u16>().1 };
+    let small = Area {
+        x: 1080,
+        y: 20,
+        w: 180,
+        h: 320,
+    };
+    for mode in [Mode::Large, Mode::Small] {
+        let raw = DmaBuffer::new(mode.bytes())?;
+        let from = mode.width();
+        measure(&format!("upright from {from}"), &mut || {
+            Ok(ppa.turn((&raw, mode), &mut upright, SIZE)?)
+        })?;
+        measure(&format!("preview from {from}"), &mut || {
+            Ok(ppa.preview((&raw, mode), &small, glass)?)
+        })?;
     }
-    let seconds = start.elapsed().as_secs_f32();
-    Ok(format!(
-        "our side: {:.1} pictures per second encoded with {width}x{height}, {:.0} kbit/s, \
-         {:.1} previews; {:.1} ms to turn, {:.1} to encode, {:.1} for a preview\n",
-        count as f32 / seconds,
-        bytes as f32 * 8.0 / 1000.0 / seconds,
-        shown as f32 / seconds,
-        turning.as_secs_f32() * 1000.0 / count as f32,
-        encoding.as_secs_f32() * 1000.0 / count as f32,
-        drawing.as_secs_f32() * 1000.0 / shown.max(1) as f32,
-    ))
+    let area = Area {
+        x: 0,
+        y: 0,
+        w: 960,
+        h: 540,
+    };
+    let shared = Shared::new((320, 180), area)?;
+    measure("others, 320x180 to 960x540", &mut || {
+        Ok(ppa.show(&shared, glass)?)
+    })?;
+    Ok(text)
 }

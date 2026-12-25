@@ -19,8 +19,10 @@ use super::ov5647::{self, Sensor};
 
 pub use super::ov5647::{FPS, LEAST_FPS, Mode};
 
-/// One is being filled, one is in use, one waits.
-const BUFFERS: usize = 3;
+/// One is being filled, one is in use, one waits, and the screen has up to two.
+const BUFFERS: usize = 5;
+/// Large pictures take much memory. When all are in use, the next picture is lost.
+const LARGE_BUFFERS: usize = 4;
 
 /// FreeRTOS queue, because the interrupt uses it too.
 struct Queue<T: Copy>(QueueHandle_t, core::marker::PhantomData<T>);
@@ -146,16 +148,20 @@ impl Camera {
     /// Switch the camera on. The interrupts run on the core of the caller.
     pub fn start(mode: Mode, fps: u32) -> Result<Self, EspError> {
         let sensor = Sensor::find()?;
+        let buffers = match mode {
+            Mode::Small => BUFFERS,
+            Mode::Large => LARGE_BUFFERS,
+        };
         let pool = Pool {
             mode,
-            buffers: (0..BUFFERS)
+            buffers: (0..buffers)
                 .map(|_| DmaBuffer::new(mode.bytes()))
                 .collect::<Result<_, _>>()?,
             free: Queue::new()?,
             done: Queue::new()?,
             lost: AtomicU32::new(0),
         };
-        (0..BUFFERS).for_each(|i| pool.free.send(i));
+        (0..buffers).for_each(|i| pool.free.send(i));
         // From here on `drop` cleans up.
         let mut camera = Self {
             sensor,

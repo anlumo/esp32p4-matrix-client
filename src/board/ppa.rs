@@ -5,43 +5,29 @@
 //! they are portraits. Everything here comes out upright. Sizes are in sixteenths of
 //! 720x1280, because the PPA scales in such steps.
 
-use std::sync::Arc;
-
 use esp_idf_svc::sys::*;
 
-use super::camera::Mode;
+use super::camera::{Frame, Mode};
 use super::check;
 use super::display::{PANEL_H, PANEL_W};
 use super::memory::DmaBuffer;
 
-/// A small picture for the screen, already turned to the panel's orientation (RGB565).
+/// The camera's picture as a preview. As those of the others it goes straight into the
+/// framebuffer.
 pub struct Picture {
-    pixels: DmaBuffer,
-    /// Place on the panel.
-    pub x: usize,
-    pub y: usize,
-    pub w: usize,
-    pub h: usize,
+    pub frame: Frame,
+    pub covers: Area,
 }
 
 impl Picture {
-    /// An upright picture of 45x80 pixels times `sixteenths`, with the top left corner at
-    /// a point of the turned screen.
-    pub fn new(sixteenths: usize, (x, y): (usize, usize)) -> Result<Self, EspError> {
+    /// Upright 45x80 pixels times `sixteenths`, with the top left corner at a point of the
+    /// turned screen.
+    pub fn new(frame: Frame, sixteenths: usize, (x, y): (usize, usize)) -> Self {
         let (w, h) = (45 * sixteenths, 80 * sixteenths);
-        Ok(Self {
-            pixels: DmaBuffer::new(w * h * 2)?,
-            x: y,
-            y: PANEL_H.saturating_sub(x + w),
-            w: h,
-            h: w,
-        })
-    }
-
-    pub fn rows(&self) -> impl Iterator<Item = &[u16]> {
-        let pixels = self.pixels.start().cast::<u16>().cast_const();
-        // SAFETY: allocated with this size, and aligned to whole cache lines.
-        unsafe { core::slice::from_raw_parts(pixels, self.w * self.h) }.chunks_exact(self.w)
+        Self {
+            frame,
+            covers: Area { x, y, w, h },
+        }
     }
 }
 
@@ -52,6 +38,14 @@ pub struct Area {
     pub y: usize,
     pub w: usize,
     pub h: usize,
+}
+
+impl Area {
+    /// The lines of the panel that it covers.
+    fn lines(&self) -> core::ops::Range<usize> {
+        let end = PANEL_H.saturating_sub(self.x);
+        end.saturating_sub(self.w)..end
+    }
 }
 
 /// A picture of somebody else, upright, in the format of the camera. The PPA draws it
@@ -93,16 +87,10 @@ impl Shared {
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         &mut self.pixels
     }
-
-    /// The lines of the panel that it covers.
-    pub fn lines(&self) -> core::ops::Range<usize> {
-        let end = PANEL_H.saturating_sub(self.covers.x);
-        end.saturating_sub(self.covers.w)..end
-    }
 }
 
-/// For a preview that is much smaller the PPA reads only every third line of the camera's picture: that
-/// takes a third of the time, and U and V lines still take turns.
+/// For a preview that is much smaller the PPA reads only every third line of the camera's
+/// picture: that takes a third of the time, and U and V lines still take turns.
 const SKIP: usize = 3;
 
 /// Width and height of an upright picture for the encoder. It works in blocks of 16x16,
@@ -132,31 +120,23 @@ impl Ppa {
     /// Into a framebuffer. Of the lines that `picture` covers, nothing may be left in the
     /// cache only: the driver throws that away.
     pub fn show(&self, picture: &Shared, buffer: &mut [u16]) -> Result<(), EspError> {
-        assert!(buffer.len() == PANEL_W * PANEL_H);
         let scale = picture.sixteenths as f32 / 16.0;
         let mut job = job(&picture.pixels, (picture.width, picture.height), scale);
-        job.out.buffer = buffer.as_mut_ptr().cast();
-        job.out.buffer_size = size_of_val(buffer) as u32;
-        job.out.pic_w = PANEL_W as u32;
-        job.out.pic_h = PANEL_H as u32;
-        job.out.block_offset_x = picture.covers.y as u32;
-        job.out.block_offset_y = picture.lines().start as u32;
-        job.out.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_RGB565;
+        onto_glass(&mut job, &picture.covers, buffer);
         // Counter-clockwise, as Slint's `Rotate270` in screen.rs.
         job.rotation_angle = ppa_srm_rotation_angle_t_PPA_SRM_ROTATION_ANGLE_90;
         self.run(&job)
     }
 
-    /// Mirrored, as everybody knows their own face. `None` while the screen still uses
-    /// `picture`.
-    pub fn draw(
+    /// The same with a picture of the camera, mirrored, as everybody knows their own face.
+    pub fn preview(
         &self,
         (frame, mode): (&DmaBuffer, Mode),
-        picture: &mut Arc<Picture>,
-    ) -> Option<Result<(), EspError>> {
-        let picture = Arc::get_mut(picture)?;
+        covers: &Area,
+        buffer: &mut [u16],
+    ) -> Result<(), EspError> {
         let (width, height) = (mode.width(), mode.height());
-        let mut job = job(frame, (width, height), picture.w as f32 / width as f32);
+        let mut job = job(frame, (width, height), covers.h as f32 / width as f32);
         if job.scale_y * SKIP as f32 <= 1.0 {
             // Lines that are three times as long, of which only the first part is used
             job.in_.pic_w *= SKIP as u32;
@@ -164,15 +144,11 @@ impl Ppa {
             job.in_.block_h /= SKIP as u32;
             job.scale_y *= SKIP as f32;
         }
-        job.out.buffer = picture.pixels.start().cast();
-        job.out.buffer_size = picture.pixels.len() as u32;
-        job.out.pic_w = picture.w as u32;
-        job.out.pic_h = picture.h as u32;
-        job.out.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_RGB565;
+        onto_glass(&mut job, covers, buffer);
         // The panel is mounted on its side too, but the other way round. Half a turn, and
         // left and right swapped (the panel's y axis), is the same as this alone.
         job.mirror_x = true;
-        Some(self.run(&job))
+        self.run(&job)
     }
 
     /// An upright picture for the encoder, with the size of [`video_size`]. Not mirrored,
@@ -219,6 +195,17 @@ fn job(pixels: &DmaBuffer, (w, h): (usize, usize), scale: f32) -> ppa_srm_oper_c
     job.scale_y = scale;
     job.mode = ppa_trans_mode_t_PPA_TRANS_MODE_BLOCKING;
     job
+}
+
+fn onto_glass(job: &mut ppa_srm_oper_config_t, covers: &Area, buffer: &mut [u16]) {
+    assert!(buffer.len() == PANEL_W * PANEL_H);
+    job.out.buffer = buffer.as_mut_ptr().cast();
+    job.out.buffer_size = size_of_val(buffer) as u32;
+    job.out.pic_w = PANEL_W as u32;
+    job.out.pic_h = PANEL_H as u32;
+    job.out.block_offset_x = covers.y as u32;
+    job.out.block_offset_y = covers.lines().start as u32;
+    job.out.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_RGB565;
 }
 
 impl Drop for Ppa {

@@ -47,7 +47,7 @@ pub enum Event {
     Shot(std::sync::mpsc::Sender<Vec<u8>>),
     /// What the camera sees, to lie on top of the screen.
     #[cfg(feature = "remote")]
-    Preview(Option<std::sync::Arc<board::ppa::Picture>>),
+    Preview(Option<board::ppa::Picture>),
     /// The video of somebody else, to lie on top of the screen.
     #[cfg(feature = "remote")]
     Shared(Option<std::sync::Arc<board::ppa::Shared>>),

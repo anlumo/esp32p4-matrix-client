@@ -20,8 +20,6 @@ use super::ppa::{self, Picture, Ppa};
 const STACK: usize = 16 * 1024;
 /// Above drawing and the Matrix client: a late picture is a lost one.
 const PRIORITY: u8 = 6;
-/// The screen shows one, one waits for it, one is drawn.
-const PREVIEWS: usize = 3;
 /// So often the encoder is told how many pictures it really gets.
 const COUNT_FOR: Duration = Duration::from_secs(2);
 /// When there is not enough time for everything, the preview still moves this often.
@@ -32,7 +30,7 @@ pub struct Preview {
     pub size: usize,
     /// Top left corner on the screen.
     pub position: (usize, usize),
-    pub show: Box<dyn FnMut(Arc<Picture>) + Send>,
+    pub show: Box<dyn FnMut(Picture) + Send>,
 }
 
 pub struct Encoding {
@@ -135,7 +133,7 @@ struct Pipeline {
     // Dropped first, so that nothing writes to the buffers any more.
     camera: Camera,
     ppa: Ppa,
-    preview: Option<(Preview, Vec<Arc<Picture>>)>,
+    preview: Option<Preview>,
     /// The last one is the upright picture for the encoder.
     encoding: Option<(Encoding, Encoder, DmaBuffer)>,
     last_preview: Instant,
@@ -149,13 +147,6 @@ impl Pipeline {
         preview: Option<Preview>,
         encoding: Option<Encoding>,
     ) -> Result<Self, EspError> {
-        let preview = preview
-            .map(|preview| {
-                let new = || Picture::new(preview.size, preview.position).map(Arc::new);
-                let pictures = (0..PREVIEWS).map(|_| new()).collect::<Result<_, _>>()?;
-                Ok::<_, EspError>((preview, pictures))
-            })
-            .transpose()?;
         let encoding = encoding
             .map(|encoding| {
                 let (width, height) = ppa::video_size(encoding.size);
@@ -188,15 +179,13 @@ impl Pipeline {
             self.stats.pictures += 1;
             // An error is in the log already, and the next picture is a key frame then.
             let _ = self.encode(&frame, control);
-            // Encoder and PPA at the same time are hardly faster, because both wait for the
-            // PSRAM, and every picture would be under way for twice as long.
+            // The PPA would draw it while it should already turn the next one.
             if self.encoding.is_none()
                 || !self.camera.is_waiting()
                 || self.last_preview.elapsed() >= PREVIEW_AT_LEAST
             {
-                self.draw(&frame);
+                self.show(frame);
             }
-            drop(frame);
             if let Some(line) = self.stats.line() {
                 let (lost, state) = (self.camera.take_lost(), self.camera.state());
                 let line = format!("{line}, {lost} lost, {state}");
@@ -214,21 +203,11 @@ impl Pipeline {
         }
     }
 
-    fn draw(&mut self, frame: &Frame) {
-        let Some((preview, pictures)) = &mut self.preview else {
-            return;
-        };
-        let start = Instant::now();
-        self.last_preview = start;
-        // If the screen is busy with all of them, it gets the next one.
-        let drawn = pictures.iter_mut().find_map(|picture| {
-            let result = self.ppa.draw((frame.pixels(), frame.mode()), picture)?;
-            Some(result.map(|()| picture.clone()))
-        });
-        self.stats.drawing += start.elapsed();
-        if let Some(Ok(picture)) = drawn {
+    fn show(&mut self, frame: Frame) {
+        if let Some(preview) = &mut self.preview {
+            self.last_preview = Instant::now();
             self.stats.previews += 1;
-            (preview.show)(picture);
+            (preview.show)(Picture::new(frame, preview.size, preview.position));
         }
     }
 
@@ -303,7 +282,6 @@ struct Stats {
     bytes: usize,
     turning: Duration,
     encoding: Duration,
-    drawing: Duration,
     delay: i64,
     longest: i64,
 }
@@ -330,8 +308,8 @@ impl Stats {
         let seconds = period.as_secs_f32();
         let each = |time: Duration, count: u32| time.as_secs_f32() * 1000.0 / count.max(1) as f32;
         Some(format!(
-            "{:.1} pictures per second, {:.1} on the screen, {:.1} encoded, {:.0} kbit/s, \
-             {:.1} ms to turn, {:.1} to encode, {:.1} to draw, {:.1} ms from the last line \
+            "{:.1} pictures per second, {:.1} for the screen, {:.1} encoded, {:.0} kbit/s, \
+             {:.1} ms to turn, {:.1} to encode, {:.1} ms from the last line \
              to the packet ({:.1} at most)",
             old.pictures as f32 / seconds,
             old.previews as f32 / seconds,
@@ -339,7 +317,6 @@ impl Stats {
             old.bytes as f32 * 8.0 / 1000.0 / seconds,
             each(old.turning, old.packets),
             each(old.encoding, old.packets),
-            each(old.drawing, old.previews),
             old.delay as f32 / 1000.0 / old.packets.max(1) as f32,
             old.longest as f32 / 1000.0,
         ))
