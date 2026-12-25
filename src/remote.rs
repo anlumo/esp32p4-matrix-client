@@ -22,6 +22,7 @@ use log::{info, warn};
 use crate::Event;
 use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
 use crate::board::h264::Packet;
+use crate::board::load::Load;
 use crate::board::video::{Control, Encoding, Preview, Video};
 
 pub fn start_console(events: Sender<Event>) {
@@ -151,6 +152,8 @@ fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
 enum Record {
     /// 'V'
     Video(Packet),
+    /// 'T': measured values
+    Text(String),
     /// 'E'
     End,
 }
@@ -165,6 +168,7 @@ impl Record {
                 packet.captured as u32,
                 (packet.encoded - packet.captured) as u32,
             ),
+            Self::Text(text) => (b'T', false, text.as_bytes(), 0, 0),
             Self::End => (b'E', false, &[][..], 0, 0),
         };
         let mut head = vec![kind, key.into(), 0, 0];
@@ -220,6 +224,8 @@ fn video(
             }),
         }
     });
+    let mut load = Load::now();
+    let mut measured = Instant::now();
     let video = Video::start(screen, encoding).map_err(std::io::Error::other)?;
     *control.lock().unwrap() = Some(video.control.clone());
     *VIDEO.lock().unwrap() = Some(video.control.clone());
@@ -232,9 +238,32 @@ fn video(
             // No encoder.
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(200)),
         }
+        if measured.elapsed() > Duration::from_secs(10) {
+            measured = Instant::now();
+            let now = Load::now();
+            let line = format!("{}; {}", now.since(&load), memory());
+            load = now;
+            info!("load: {line}");
+            Record::Text(line).send(stream)?;
+        }
     }
     drop(video);
     Record::End.send(stream)
+}
+
+fn memory() -> String {
+    use esp_idf_svc::sys::*;
+    let kb = |bytes| bytes / 1024;
+    unsafe {
+        format!(
+            "internal {} KB free, least {}, largest piece {}; PSRAM {} KB free, least {}",
+            kb(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            kb(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+            kb(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+            kb(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+            kb(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)),
+        )
+    }
 }
 
 /// Fetch a page twice with the client's HTTP, to test certificates, redirections

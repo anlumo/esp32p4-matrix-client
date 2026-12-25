@@ -89,6 +89,8 @@ class Board:
                 if kind == b"V":
                     clip.write(content)
                     log.write(f"{'key' if key else 'p'} {length} {taken} {delay}\n")
+                elif kind == b"T":
+                    print(content.decode(), flush=True)
                 else:
                     break
 
