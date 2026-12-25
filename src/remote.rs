@@ -227,7 +227,9 @@ fn video(
             }),
         }
     });
-    let mut load = Load::now();
+    // Only before and after, because it holds up everything for a moment, and that makes a
+    // flash in the picture.
+    let load = Load::now();
     let mut measured = Instant::now();
     let video = Video::start(screen, encoding).map_err(std::io::Error::other)?;
     *control.lock().unwrap() = Some(video.control.clone());
@@ -243,13 +245,12 @@ fn video(
         }
         if measured.elapsed() > Duration::from_secs(10) {
             measured = Instant::now();
-            let now = Load::now();
-            let line = format!("{}; {}", now.since(&load), memory());
-            load = now;
-            info!("load: {line}");
-            Record::Text(line).send(stream)?;
+            Record::Text(memory()).send(stream)?;
         }
     }
+    let line = Load::now().since(&load);
+    info!("load: {line}; {}", memory());
+    Record::Text(line).send(stream)?;
     drop(video);
     Record::End.send(stream)
 }
