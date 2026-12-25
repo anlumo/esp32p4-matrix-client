@@ -156,6 +156,38 @@ def make_video(path):
          "-t", "10", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-profile:v", "baseline",
          "-preset", "veryfast", "-tune", "zerolatency", "-g", "150", "-b:v", "300k",
          "-x264-params", "aud=1:sliced-threads=0:threads=1", "-f", "h264", path], check=True)
+    start = b"\0\0\0\1"
+    units = path.read_bytes().split(start)
+    changed = [short_settings(u) if u[:1] and u[0] & 0x1f == 7 else u for u in units]
+    assert changed != units
+    path.write_bytes(start.join(changed))
+
+
+def short_settings(unit):
+    """The settings (SPS) without the additional information (VUI), as simple encoders
+    write them. Browsers want it, so our client has to add it."""
+    bits = "".join(f"{byte:08b}" for byte in unit.replace(b"\0\0\3", b"\0\0"))
+    at = 32
+
+    def number():
+        nonlocal at
+        zeros = bits.index("1", at) - at
+        at += 2 * zeros + 1
+        return int(bits[at - zeros - 1:at], 2) - 1
+
+    number(), number()
+    order = number()
+    assert order in (0, 2), order
+    if order == 0:
+        number()
+    number()
+    at += 1
+    number(), number()
+    # Whole pictures, prediction, and no part cut off.
+    assert bits[at] == "1" and bits[at + 2:at + 4] == "01", bits[at:at + 4]
+    bits = bits[:at + 3] + "01"
+    bits += "0" * (-len(bits) % 8)
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
 
 
 def wait_for(shell, since, pattern, count, seconds=40):
