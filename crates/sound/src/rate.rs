@@ -3,19 +3,19 @@
 use crate::{RATE, STEP, VOICE_RATE, VOICE_STEP};
 
 const FACTOR: usize = (RATE / VOICE_RATE) as usize;
-const TAPS: usize = 72;
+const TAPS: usize = 48;
 
-/// Keeps what is below 7 kHz and takes one of three samples.
+/// Keeps what is below 6.5 kHz and takes one of three samples.
 pub struct ToVoice {
-    filter: [f32; TAPS],
+    filter: Box<[f32; TAPS]>,
     /// The end of the last step, then the current one.
-    samples: [f32; TAPS + STEP],
+    samples: Box<[f32; TAPS + STEP]>,
 }
 
 impl Default for ToVoice {
     fn default() -> Self {
-        // A sinc for 7.6 kHz with a Hamming window; 6 dB down there, all of what would
-        // come back as a wrong tone below 6.5 kHz is at least 50 dB down.
+        // A sinc for 7.6 kHz with a Hamming window; 6 dB down there, and what would come
+        // back as a wrong tone below 6 kHz is at least 50 dB down.
         let mut filter = [0.0; TAPS];
         let cut = 2.0 * 7600.0 / RATE as f32;
         for (i, tap) in filter.iter_mut().enumerate() {
@@ -27,22 +27,30 @@ impl Default for ToVoice {
         let sum: f32 = filter.iter().sum();
         filter.iter_mut().for_each(|tap| *tap /= sum);
         Self {
-            filter,
-            samples: [0.0; TAPS + STEP],
+            filter: Box::new(filter),
+            samples: Box::new([0.0; TAPS + STEP]),
         }
     }
 }
 
 impl ToVoice {
     /// `samples` has the step at 48 kHz.
-    pub fn step(&mut self, samples: impl Iterator<Item = i16>) -> [i16; VOICE_STEP] {
+    pub fn step(&mut self, samples: &[i16; STEP]) -> [i16; VOICE_STEP] {
         self.samples.copy_within(STEP.., 0);
         for (to, sample) in self.samples[TAPS..].iter_mut().zip(samples) {
-            *to = f32::from(sample);
+            *to = f32::from(*sample);
         }
         std::array::from_fn(|i| {
             let from = &self.samples[(i + 1) * FACTOR..][..TAPS];
-            let sum: f32 = from.iter().zip(&self.filter).map(|(s, f)| s * f).sum();
+            // Four sums, because the processor would wait for each one before the next.
+            let mut sums = [0.0f32; 4];
+            let pairs = from.as_chunks::<4>().0.iter();
+            for (s, f) in pairs.zip(self.filter.as_chunks::<4>().0) {
+                for i in 0..4 {
+                    sums[i] += s[i] * f[i];
+                }
+            }
+            let sum: f32 = sums.iter().sum();
             // `as` stops at the limits.
             sum.round() as i16
         })
@@ -60,18 +68,18 @@ mod tests {
         let tone = |i: usize| (i as f32 * hz / RATE as f32 * std::f32::consts::TAU).sin();
         let mut out = Vec::new();
         for step in 0..20 {
-            let samples = (0..STEP).map(|i| (tone(step * STEP + i) * 32767.0) as i16);
-            out.extend(rate.step(samples));
+            let samples = std::array::from_fn(|i| (tone(step * STEP + i) * 32767.0) as i16);
+            out.extend(rate.step(&samples));
         }
         level(&out[VOICE_STEP..])
     }
 
     #[test]
     fn speech_passes_and_higher_tones_do_not_come_back_as_wrong_ones() {
-        for hz in [100.0, 1000.0, 3000.0, 6500.0] {
+        for hz in [100.0, 1000.0, 3000.0, 6000.0] {
             assert!((passes(hz) + 3.0).abs() < 0.5, "{hz} Hz: {}", passes(hz));
         }
-        for hz in [9500.0, 12_000.0, 15_900.0, 20_000.0] {
+        for hz in [10_000.0, 12_000.0, 15_900.0, 20_000.0] {
             assert!(passes(hz) < -50.0, "{hz} Hz: {}", passes(hz));
         }
     }

@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Test the sound for calls on a board that runs a build with the `remote` feature.
 
-  sound.py <ip> bench                         how long Opus takes
+  sound.py <ip> bench                         how long Opus and the echo canceller take
+  sound.py <ip> echo <speaker> <near> <name>  play a voice, write what was heard to
+                                              <name>-*.wav; see src/remote/sound.rs
+
+The last three files of `echo` are what the microphones hear and what is left of it for
+the others. crates/sound/examples/echo.rs measures them.
 """
 import subprocess
 import sys

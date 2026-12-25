@@ -4,7 +4,7 @@
 // Only the tests make calls so far.
 #![cfg_attr(not(feature = "remote"), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
 use p4m_core::volume;
+use p4m_sound::STEP;
 
 use super::{I2cDevice, check};
 
@@ -26,11 +27,16 @@ const AMPLIFIER: gpio_num_t = gpio_num_t_GPIO_NUM_53;
 const BUFFERS: u32 = 6;
 const BUFFER_FRAMES: u32 = RATE / 200;
 const TIMEOUT_MS: u32 = 1000;
+/// Of these, a call keeps so much filled for the loudspeaker.
+const AHEAD: usize = 2 * STEP;
 /// Opus and the echo canceller put a lot there when they are set up. It is in the PSRAM,
 /// where they were as fast as with stack and data in the internal memory.
 const CALL_STACK: usize = 256 * 1024;
 /// Above drawing and Matrix, below the drivers.
 const CALL_PRIORITY: u8 = 18;
+/// Milliseconds from [`Audio::converse`] through the loudspeaker to the microphones and
+/// back, for the echo canceller. Measured: 23 to 29.
+pub const ECHO_DELAY: i32 = 20;
 
 struct Chip(I2cDevice);
 
@@ -64,6 +70,28 @@ pub struct Audio {
 }
 
 static AUDIO: OnceLock<Audio> = OnceLock::new();
+
+/// Buffers of 5 ms that came too late for the loudspeaker, and that nobody took from the
+/// microphones. The first one also counts while nothing is played.
+static GAPS_OUT: AtomicU32 = AtomicU32::new(0);
+static GAPS_IN: AtomicU32 = AtomicU32::new(0);
+
+pub fn gaps() -> (u32, u32) {
+    (
+        GAPS_OUT.load(Ordering::Relaxed),
+        GAPS_IN.load(Ordering::Relaxed),
+    )
+}
+
+unsafe extern "C" fn count_gap(
+    _: i2s_chan_handle_t,
+    _: *mut i2s_event_data_t,
+    count: *mut core::ffi::c_void,
+) -> bool {
+    // SAFETY: one of the two statics above.
+    unsafe { &*count.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+    false
+}
 
 /// `None` if the chips did not answer at the start.
 pub fn audio() -> Option<&'static Audio> {
@@ -128,6 +156,20 @@ fn open_i2s() -> Result<(Channel, Channel), EspError> {
         config.gpio_cfg.din = gpio_num_t_GPIO_NUM_11;
         check(i2s_channel_init_std_mode(output, &config), "I2S output")?;
         check(i2s_channel_init_std_mode(input, &config), "I2S input")?;
+        let mut events: i2s_event_callbacks_t = core::mem::zeroed();
+        events.on_send_q_ovf = Some(count_gap);
+        let count = (&raw const GAPS_OUT).cast_mut().cast();
+        check(
+            i2s_channel_register_event_callback(output, &events, count),
+            "I2S output",
+        )?;
+        let mut events: i2s_event_callbacks_t = core::mem::zeroed();
+        events.on_recv_q_ovf = Some(count_gap);
+        let count = (&raw const GAPS_IN).cast_mut().cast();
+        check(
+            i2s_channel_register_event_callback(input, &events, count),
+            "I2S input",
+        )?;
         // The output makes the clock for both directions, so it always runs.
         check(i2s_channel_enable(output), "I2S output")?;
     }
@@ -295,6 +337,42 @@ impl Audio {
             samples.fill(0);
         }
         Ok(())
+    }
+}
+
+impl Audio {
+    /// Both directions at once, in steps of 10 ms: `step` gets what both microphones
+    /// heard and says what to play next, until it returns `false`. It has 10 ms for that
+    /// on average, and about 15 ms once in a while. Run it with [`spawn_call`].
+    ///
+    /// Both directions have the same clock. So a sound always needs the same time from
+    /// here to the microphones, which the echo canceller relies on.
+    pub fn converse(
+        &self,
+        mut step: impl FnMut(&[[i16; 2]; STEP], &mut [i16; STEP]) -> bool,
+    ) -> Result<(), EspError> {
+        let mut heard = [[0; 2]; STEP];
+        let mut both = [[0; 2]; STEP];
+        self.listen(true)?;
+        self.amplifier(true);
+        let mut run = || {
+            self.play(&[0; 2 * AHEAD])?;
+            loop {
+                self.record(heard.as_flattened_mut())?;
+                let mut out = [0; STEP];
+                if !step(&heard, &mut out) {
+                    return Ok(());
+                }
+                for (to, sample) in both.iter_mut().zip(out) {
+                    *to = [sample; 2];
+                }
+                self.play(both.as_flattened())?;
+            }
+        };
+        let result = run();
+        self.drain();
+        self.amplifier(false);
+        self.listen(false).and(result)
     }
 }
 

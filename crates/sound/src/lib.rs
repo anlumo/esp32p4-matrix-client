@@ -1,10 +1,13 @@
-//! Sound of a call without the hardware. [`Talker`] makes Opus packets from what the
-//! microphone hears, without the echo of the loudspeaker; [`Listener`] makes sound from
-//! the packets of one participant. Both work in steps of 10 ms and never wait.
+//! Sound of a call without the hardware. [`Ear`] takes our voice out of what the
+//! microphone hears, without the echo of the loudspeaker, and [`Talker`] makes Opus
+//! packets from it. [`Listener`] makes sound from the packets of one participant. All work
+//! in steps of 10 ms and never wait.
 //!
 //! The board's sound chips run at 48 kHz. Our own voice is sent with 16 kHz: that has
 //! all of speech, and the echo canceller needs a third of the time. What the others say
 //! is played with 48 kHz.
+//!
+//! To make them takes a deep stack, about 100 KB. The steps need a third of that.
 
 pub mod codec;
 pub mod echo;
@@ -18,7 +21,7 @@ mod talker;
 
 pub use listener::{Listener, Stats};
 pub use rate::ToVoice;
-pub use talker::{Options, Talker};
+pub use talker::{Ear, Talker};
 
 /// Samples per second of the loudspeaker and the microphones, and of the time stamps in
 /// RTP packets with Opus.

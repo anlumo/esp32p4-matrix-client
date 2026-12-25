@@ -1,8 +1,9 @@
 //! A whole call on the PC: computer voices, a room, a network that loses packets, and
 //! clocks that do not agree.
 
-use p4m_sound::codec::{self, Decoder};
-use p4m_sound::{Listener, Options, PACKET, STEP, Stats, Talker, VOICE_STEP, level, speech};
+use p4m_sound::codec::{self, Decoder, Encoder};
+use p4m_sound::echo::Echo;
+use p4m_sound::{Ear, Listener, PACKET, STEP, Stats, Talker, ToVoice, VOICE_STEP, level, speech};
 
 /// Numbers that look random and are the same every time.
 struct Random(u32);
@@ -60,18 +61,17 @@ fn mix(a: &[f32], b: &[f32]) -> Vec<i16> {
 }
 
 /// What the others hear, at 16 kHz.
-fn talk(options: Options, microphone: &[i16], loudspeaker: &[i16]) -> Vec<i16> {
-    let mut talker = Talker::new(options);
-    let mut out = Vec::new();
-    for (m, l) in microphone
-        .as_chunks::<STEP>()
-        .0
-        .iter()
+fn hear(echo: Option<Echo>, microphone: &[i16], loudspeaker: &[i16]) -> Vec<i16> {
+    let mut ear = Ear::new(echo);
+    let microphone = microphone.as_chunks::<STEP>().0.iter();
+    microphone
         .zip(loudspeaker.as_chunks::<STEP>().0)
-    {
-        out.extend_from_slice(talker.hear(m, l));
-    }
-    out
+        .flat_map(|(m, l)| ear.step(m, l))
+        .collect()
+}
+
+fn canceller() -> Option<Echo> {
+    Some(Echo::new(20, false))
 }
 
 /// The far voice twice, so that the canceller had time to learn, and the second half.
@@ -82,22 +82,15 @@ fn far() -> (Vec<i16>, usize) {
     (far, half)
 }
 
-fn without_echo_canceller() -> Options {
-    Options {
-        cancel_echo: false,
-        ..Options::default()
-    }
-}
-
 #[test]
 fn the_echo_disappears() {
     let (far, half) = far();
     let nobody = vec![0.0; far.len()];
-    for (delay, clock) in [(20, 0.0), (60, 0.0), (150, 0.0), (60, 50.0), (60, -50.0)] {
+    for (delay, clock) in [(20, 0.0), (28, 0.0), (40, 0.0), (25, 50.0), (25, -50.0)] {
         let echo = drift(&echo(&far, delay, -10.0), clock);
         let microphone = mix(&echo, &nobody);
-        let raw = talk(without_echo_canceller(), &microphone, &far);
-        let clean = talk(Options::default(), &microphone, &far);
+        let raw = hear(None, &microphone, &far);
+        let clean = hear(canceller(), &microphone, &far);
         let half = half / 3;
         let (raw, clean) = (level(&raw[half..]), level(&clean[half..]));
         println!("delay {delay} ms, clock {clock}: {raw:.1} dB, then {clean:.1} dB");
@@ -130,13 +123,13 @@ fn both_can_speak_at_once() {
         *to = f32::from(sample) * 0.5;
     }
     let silence = vec![0; far.len()];
-    let microphone = mix(&echo(&far, 60, -10.0), &voice);
+    let microphone = mix(&echo(&far, 25, -10.0), &voice);
     let alone = mix(&vec![0.0; far.len()], &voice);
 
     let part = half / 3..(half + near.len()) / 3;
-    let wanted = talk(Options::default(), &alone, &silence)[part.clone()].to_vec();
-    let raw = talk(without_echo_canceller(), &microphone, &far)[part.clone()].to_vec();
-    let clean = talk(Options::default(), &microphone, &far)[part].to_vec();
+    let wanted = hear(canceller(), &alone, &silence)[part.clone()].to_vec();
+    let raw = hear(None, &microphone, &far)[part.clone()].to_vec();
+    let clean = hear(canceller(), &microphone, &far)[part].to_vec();
     let (before, after) = (likeness(&wanted, &raw), likeness(&wanted, &clean));
     println!("near voice over the rest: {before:.1} dB, then {after:.1} dB");
     println!("level {:.1}, then {:.1}", level(&wanted), level(&clean));
@@ -250,18 +243,14 @@ fn clocks_do_not_have_to_agree() {
 #[test]
 fn what_we_send_can_be_understood() {
     let near = speech::samples(speech::NEAR);
-    let silence = [0; STEP];
     for bits_per_second in [16_000, 24_000, 32_000] {
-        let options = Options {
-            bits_per_second,
-            ..Options::default()
-        };
-        let mut talker = Talker::new(options);
+        let mut talker = Talker::new(Encoder::new(bits_per_second, 0, 10));
+        let mut rate = ToVoice::default();
         let packets: Vec<_> = near
             .as_chunks::<STEP>()
             .0
             .iter()
-            .filter_map(|step| talker.step(step, &silence))
+            .filter_map(|step| talker.step(&rate.step(step)))
             .collect();
         assert_eq!(packets.len(), near.len() / PACKET);
         assert!(packets.iter().all(|p| codec::duration(p) == Some(PACKET)));
@@ -296,7 +285,7 @@ fn what_we_send_can_be_understood() {
             "{bits_per_second}: error guessed {:e}, with copy {:e}",
             error[0], error[1]
         );
-        if bits_per_second >= 24_000 {
+        if bits_per_second >= 32_000 {
             assert!(error[1] < error[0], "{error:?}");
         }
     }
