@@ -6,10 +6,18 @@
   remote.py <ip> drag <x0> <y0> <x1> <y1> [milliseconds]
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
+  remote.py <ip> photo <file.png>      picture of the camera, upright
+  remote.py <ip> video <file.h264> <size> <kbit/s> <preview> <x> <y> <seconds>
+                                       sizes in sixteenths of 720x1280, 0 for none:
+                                       4, 8, 12 or 16 for the clip (8 is 352x640),
+                                       up to 9 for the preview (4 is 180x320)
+  remote.py <ip> camera <command>      `bitrate <kbit/s>` or `key`, while a video runs
 
-Needs Pillow for `shot`.
+The camera shows a private room: do not put its pictures into the repository.
+Needs Pillow for `shot`, and ffmpeg for `photo`.
 """
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -45,6 +53,48 @@ class Board:
             data += part
         glass = Image.frombuffer("RGB", (H, W), data, "raw", "BGR;16", 0, 1)
         glass.transpose(Image.Transpose.ROTATE_270).save(path)
+
+    def receive(self, count):
+        data = bytearray()
+        while len(data) < count:
+            part = self.s.recv(min(65536, count - len(data)))
+            if not part:
+                sys.exit("the board closed the connection")
+            data += part
+        return bytes(data)
+
+    def photo(self, path):
+        self.send("camera photo")
+        head = b""
+        while not head.endswith(b"\n"):
+            head += self.receive(1)
+        width, height, state = head.decode().split(" ", 2)
+        row = int(width) * 3 // 2
+        # Lines "U Y Y ..." and "V Y Y ..." in turns
+        data = self.receive(row * int(height))
+        y = bytearray(row * int(height) * 2 // 3)
+        y[0::2], y[1::2] = data[1::3], data[2::3]
+        lines = [data[i : i + row : 3] for i in range(0, len(data), row)]
+        planes = bytes(y) + b"".join(lines[0::2]) + b"".join(lines[1::2])
+        ffmpeg = "ffmpeg -v error -y -f rawvideo -pix_fmt yuv420p -i - -frames:v 1 -vf transpose=cclock".split()
+        ffmpeg[4:4] = ["-s", f"{width}x{height}"]
+        subprocess.run([*ffmpeg, path], input=planes, check=True)
+        print(state.strip())
+
+    def video(self, path, *numbers):
+        """Next to the packets a .txt with one line each: kind, bytes, times."""
+        self.send("camera video " + " ".join(numbers))
+        with open(path, "wb") as clip, open(path + ".txt", "w") as log:
+            while True:
+                kind, key, length, taken, delay = struct.unpack("<cB2xIII", self.receive(16))
+                content = self.receive(length)
+                if kind == b"V":
+                    clip.write(content)
+                    log.write(f"{'key' if key else 'p'} {length} {taken} {delay}\n")
+                elif kind == b"T":
+                    print(content.decode(), flush=True)
+                else:
+                    break
 
     def drag(self, x0, y0, x1, y1, ms=300):
         steps = max(2, int(ms) // 15)
@@ -87,8 +137,10 @@ if __name__ == "__main__":
     board, what, args = Board(sys.argv[1]), sys.argv[2], sys.argv[3:]
     if what == "get":
         board.send(f"get {args[0]}")
-    elif what in ("shot", "type"):
-        getattr(board, what)(args[0])
+    elif what == "camera":
+        board.send("camera " + " ".join(args))
+    elif what in ("shot", "type", "photo", "video"):
+        getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))
     time.sleep(0.2)

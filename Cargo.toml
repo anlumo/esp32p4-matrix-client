@@ -45,5 +45,7 @@ esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
 extra_components = [
     { remote_component = { name = "espressif/esp_hosted", version = "2.11.7" } },
     { remote_component = { name = "espressif/esp_wifi_remote", version = "1.2.5" } },
+    # Runs the H.264 encoder in the chip.
+    { remote_component = { name = "espressif/esp_h264", version = "1.5.2" } },
     { bindings_header = "bindings.h" },
 ]

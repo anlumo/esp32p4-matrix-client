@@ -14,6 +14,7 @@ use log::{info, warn};
 
 use super::check;
 use super::panel_init::ILI9881C_INIT;
+use super::ppa::Picture;
 
 /// Size of the glass; the picture is turned by 90 degrees.
 pub const PANEL_W: usize = 720;
@@ -160,6 +161,17 @@ impl Display {
         }
         // SAFETY: the driver allocated a whole picture, and it is not on the glass.
         unsafe { core::slice::from_raw_parts_mut(self.buffers[self.back], PANEL_W * PANEL_H) }
+    }
+
+    /// Copy a picture into the back buffer. Returns the panel lines it covers.
+    pub fn paint(&mut self, picture: &Picture) -> core::ops::Range<usize> {
+        let lines = picture.y.min(PANEL_H)..(picture.y + picture.h).min(PANEL_H);
+        let columns = picture.x.min(PANEL_W)..(picture.x + picture.w).min(PANEL_W);
+        let buffer = self.back_buffer();
+        for (line, row) in lines.clone().zip(picture.rows()) {
+            buffer[line * PANEL_W..][columns.clone()].copy_from_slice(&row[..columns.len()]);
+        }
+        lines
     }
 
     /// Put the back buffer on the glass. Only its panel lines `lines` were

@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use log::info;
@@ -16,6 +17,7 @@ use p4m_ui::slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformErro
 use p4m_ui::{App, KeyboardInput};
 
 use crate::board::display::{Display, PANEL_H, PANEL_W};
+use crate::board::ppa::Picture;
 
 struct Board {
     window: Rc<MinimalSoftwareWindow>,
@@ -52,6 +54,10 @@ pub struct Screen {
     pointer: Cell<Option<LogicalPosition>>,
     /// Where and when a finger came down that has not moved since.
     resting: Cell<Option<(LogicalPosition, Instant)>>,
+    /// Lies on top of what Slint draws.
+    preview: Option<Arc<Picture>>,
+    /// The preview is gone. Slint does not know what was below it.
+    uncovered: bool,
     stats: Stats,
 }
 
@@ -82,6 +88,8 @@ impl Screen {
             window,
             pointer: Cell::new(None),
             resting: Cell::new(None),
+            preview: None,
+            uncovered: false,
             stats: Stats {
                 since: Instant::now(),
                 frames: 0,
@@ -127,6 +135,14 @@ impl Screen {
         }
     }
 
+    /// The next picture of the camera, or none any more.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub fn set_preview(&mut self, picture: Option<Arc<Picture>>) {
+        self.uncovered |= picture.is_none() && self.preview.is_some();
+        self.preview = picture;
+        self.window.request_redraw();
+    }
+
     /// True once per long press.
     pub fn long_press(&self) -> bool {
         let done = matches!(self.resting.get(), Some((_, since)) if since.elapsed() >= LONG_PRESS);
@@ -140,11 +156,18 @@ impl Screen {
     pub fn update(&mut self) -> Duration {
         update_timers_and_animations();
         let display = &mut self.display;
+        let preview = self.preview.as_deref();
+        let uncovered = core::mem::take(&mut self.uncovered);
         let mut drawing = Duration::ZERO;
         let drawn = self.window.clone().draw_if_needed(|renderer| {
             // Has to match `to_picture` in board/touch.rs (tested with
             // `cargo test -p p4m-sim`).
             renderer.set_rendering_rotation(RenderingRotation::Rotate270);
+            if uncovered {
+                // Every change forgets what is in the buffers, so all is drawn again.
+                renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+                renderer.set_repaint_buffer_type(RepaintBufferType::SwappedBuffers);
+            }
             let buffer = display.back_buffer();
             let start = Instant::now();
             // SAFETY: `Rgb565Pixel` is a transparent u16.
@@ -156,9 +179,19 @@ impl Screen {
             };
             let region = renderer.render(pixels, PANEL_W);
             let (top, size) = (region.bounding_box_origin(), region.bounding_box_size());
+            let mut lines = top.y as usize..(top.y as usize + size.height as usize).min(PANEL_H);
+            // Always, because the other buffer has an older picture there.
+            if let Some(picture) = preview {
+                let covered = display.paint(picture);
+                lines = if lines.is_empty() {
+                    covered
+                } else {
+                    lines.start.min(covered.start)..lines.end.max(covered.end)
+                };
+            }
             drawing = start.elapsed();
-            if size.height > 0 {
-                display.show(top.y as usize..(top.y as usize + size.height as usize).min(PANEL_H));
+            if !lines.is_empty() {
+                display.show(lines);
             }
         });
         if drawn {
