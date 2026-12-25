@@ -5,15 +5,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 
 use esp_idf_svc::hal::cpu::Core;
-use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
+use p4m_app::calls::{Hearing, Speaking};
 use p4m_app::matrix::{Host, Matrix, Update};
 use p4m_client::api::Http;
 use p4m_core::kv::{Flash, Kv, StoreError};
+use p4m_livekit::run::Net;
 
 use crate::Event;
+use crate::calls;
 use crate::http::EspHttp;
+use crate::net::EspNet;
+use crate::tasks::{NORMAL, Task, unused_stack};
 
 /// Encryption and JSON need deep stacks. They are in the PSRAM. Reading the stored
 /// Olm sessions for a room key that arrived takes a little more than 128 KB.
@@ -31,30 +35,35 @@ impl Host for Board {
 
     fn spawn(&self, name: &'static str, work: Box<dyn FnOnce() + Send>) {
         // As important as drawing, and on the other core.
-        let config = ThreadSpawnConfiguration {
-            stack_size: STACK,
-            priority: 1,
-            pin_to_core: Some(Core::Core1),
-            stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
-            ..Default::default()
+        let task = Task {
+            name,
+            stack: STACK,
+            priority: NORMAL,
+            core: Core::Core1,
         };
-        config.set().expect("task settings");
-        let thread = std::thread::Builder::new()
-            .name(name.into())
-            .stack_size(STACK)
-            .spawn(move || {
-                work();
-                info!("task {name} is done, {} KB of stack unused", unused_stack());
-            });
-        ThreadSpawnConfiguration::default()
-            .set()
-            .expect("task settings");
-        thread.expect("start a task");
+        let started = task.spawn(move || {
+            work();
+            let unused = unused_stack() / 1024;
+            info!("task {name} is done, {unused} KB of stack unused");
+        });
+        started.expect("start a task");
     }
 
     fn report(&self, update: Update) {
         log_stack();
         let _ = self.events.send(Event::Matrix(update));
+    }
+
+    fn net(&self) -> Arc<dyn Net> {
+        Arc::new(EspNet)
+    }
+
+    fn converse(&self, hearing: Hearing, speaking: Speaking) {
+        calls::converse(hearing, speaking);
+    }
+
+    fn ring(&self, on: bool) {
+        calls::ring(on);
     }
 }
 
@@ -66,14 +75,10 @@ fn log_stack() {
     let Some(name) = thread.name().filter(|name| *name != "main") else {
         return;
     };
-    let unused = unused_stack();
+    let unused = unused_stack() as u32 / 1024;
     if unused < LEAST.fetch_min(unused, Ordering::Relaxed) {
         info!("task {name}: {unused} KB of stack unused");
     }
-}
-
-fn unused_stack() -> u32 {
-    unsafe { uxTaskGetStackHighWaterMark(core::ptr::null_mut()) / 1024 }
 }
 
 pub fn start(device_name: String, events: Sender<Event>) -> Result<Matrix, StoreError> {

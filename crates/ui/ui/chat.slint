@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider, Switch } from "widgets.slint";
 import { Keyboard } from "keyboard.slint";
 import { Nav } from "login.slint";
+import { Call, CallStep } from "call.slint";
 import { DoNotDisturb } from "status.slint";
 import { Verify, TrustLevel, People } from "verify.slint";
 
@@ -388,24 +389,45 @@ export component ChatView inherits Rectangle {
         height: root.free-height;
         visible: Chat.room != "" && !Chat.menu;
 
+        // Touching the heading puts the keyboard away. Below the buttons in it.
+        if root.typing: TouchArea {
+            y: 0;
+            height: 76px;
+            clicked => { composer.drop-focus(); }
+        }
         Rectangle {
             y: 0;
             height: 76px;
             Text {
                 x: 24px;
-                width: parent.width - 24px - Theme.status-width - (Chat.encrypted ? 40px : 0px);
+                width: parent.width - 60px - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - (Chat.encrypted ? 24px : 0px);
                 text: Chat.title;
                 font-size: Theme.title;
                 color: Theme.text;
                 overflow: elide;
             }
             if Chat.encrypted: Icon {
-                x: parent.width - Theme.status-width - self.width;
+                x: parent.width - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - self.width;
                 y: 25px;
                 width: 24px;
                 height: 24px;
                 commands: Icons.lock;
                 color: Theme.accent;
+            }
+            if !Chat.invited && Call.in-room == 0: IconButton {
+                x: parent.width - Theme.status-width - self.width;
+                commands: Icons.phone;
+                enabled: Call.step == CallStep.none;
+                clicked => { composer.drop-focus(); Call.start(); }
+            }
+            if !Chat.invited && Call.in-room > 0: Button {
+                x: parent.width - Theme.status-width - self.width;
+                width: 172px;
+                height: 52px;
+                text: "Mitreden (" + Call.in-room + ")";
+                kind: ButtonKind.primary;
+                enabled: Call.step == CallStep.none || Call.step == CallStep.over;
+                clicked => { composer.drop-focus(); Call.start(); }
             }
             Rectangle {
                 y: parent.height - 1px;
@@ -417,12 +439,6 @@ export component ChatView inherits Rectangle {
             y: 76px;
             height: parent.height - 76px - 80px;
             visible: !Chat.invited;
-        }
-        // Touching the messages puts the keyboard away.
-        if root.typing: TouchArea {
-            y: 0;
-            height: 76px;
-            clicked => { composer.drop-focus(); }
         }
         composer := Field {
             x: 16px;

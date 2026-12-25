@@ -5,7 +5,7 @@ use std::path::Path;
 
 use p4m_sim::Sim;
 use p4m_ui::slint::{ComponentHandle, ModelRc, VecModel};
-use p4m_ui::{Network, Wifi, WifiStep};
+use p4m_ui::{Call, CallStep, Network, Wifi, WifiStep};
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or("screenshots".into());
@@ -48,4 +48,34 @@ fn main() {
     wifi.set_error("Zugriff abgelehnt, bitte Passwort prüfen".into());
     wifi.set_step(WifiStep::Failure);
     camera.shoot("wifi-7-failure");
+
+    let call = app.global::<Call>();
+    call.set_name("Anna Berger".into());
+    call.set_initials("AB".into());
+    call.set_disc(p4m_ui::slint::Color::from_rgb_u8(0x36, 0x8b, 0xd6));
+    call.set_volume(60);
+    call.set_duration("12:07".into());
+    let steps = [
+        (CallStep::Incoming, "incoming", "ruft an"),
+        (CallStep::Calling, "calling", "Es klingelt …"),
+        (CallStep::Connecting, "connecting", "Wird verbunden …"),
+        (CallStep::Talking, "talking", ""),
+        (
+            CallStep::Interrupted,
+            "interrupted",
+            "Verbindung unterbrochen …",
+        ),
+        (CallStep::Over, "over", "Gespräch beendet"),
+    ];
+    for (step, name, state) in steps {
+        call.set_step(step);
+        call.set_state(state.into());
+        camera.shoot(&format!("call-{name}"));
+    }
+    call.set_step(CallStep::Talking);
+    call.set_name("Familie".into());
+    call.set_others("Im Gespräch: Anna, Ben, Clara".into());
+    call.set_news("Clara ist jetzt dabei".into());
+    call.set_muted(true);
+    camera.shoot("call-group");
 }

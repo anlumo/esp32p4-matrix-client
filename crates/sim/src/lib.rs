@@ -1,5 +1,7 @@
 //! The screens on the PC, with the renderer and the embedded fonts of the board.
 
+pub mod host;
+
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};

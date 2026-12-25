@@ -11,11 +11,12 @@ use p4m_client::trust::{Trust, Verification};
 use p4m_core::{clock, sas};
 use p4m_ui::slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
 use p4m_ui::{
-    App, Chat, Login, MessageRow, Nav, Page, People, Person, Picture, RoomRow, TrustLevel, Verify,
-    VerifyStep,
+    App, Call, Chat, Login, MessageRow, Nav, Page, People, Person, Picture, RoomRow, TrustLevel,
+    Verify, VerifyStep,
 };
 use ruma::{OwnedRoomId, RoomId};
 
+use crate::call_ui::CallUi;
 use crate::matrix::{Matrix, Update};
 
 /// A room with fewer messages than this loads older ones when it is opened.
@@ -45,6 +46,7 @@ pub struct Ui {
     /// The newest message when the room was last marked as read.
     read: RefCell<String>,
     failure: Timer,
+    call: Rc<CallUi>,
 }
 
 impl Ui {
@@ -52,6 +54,7 @@ impl Ui {
     pub fn new(app: &App, matrix: Matrix, show_wifi: impl Fn() + 'static) -> Rc<Self> {
         let ui = Rc::new(Self {
             app: app.as_weak(),
+            call: CallUi::new(app, matrix.clone()),
             matrix,
             rooms: Default::default(),
             messages: Default::default(),
@@ -109,6 +112,12 @@ impl Ui {
         chat.on_logout(move || {
             to.app().global::<Login>().set_busy(false);
             to.matrix.logout();
+        });
+        let to = ui.clone();
+        app.global::<Call>().on_start(move || {
+            if let Some(room) = &*to.open.borrow() {
+                to.matrix.call(room);
+            }
         });
         ui.connect_verify(app);
         ui.connect_people(app);
@@ -310,6 +319,10 @@ impl Ui {
                     self.show_all();
                 }
             }
+            Update::Call(view) => {
+                self.call.update(view);
+                self.show_room();
+            }
             Update::LoggedOut(reason) => {
                 app.global::<Verify>().set_trust(TrustLevel::Unknown);
                 chat.set_loaded(false);
@@ -391,6 +404,8 @@ impl Ui {
                 chat.set_loading_older(self.loading_older.get());
                 replace(&self.messages, message_rows(client, room, now_ms()));
                 chat.set_grows_upwards(false);
+                let callers = p4m_rtc::member::members(room, now_ms());
+                app.global::<Call>().set_in_room(callers.len() as i32);
                 self.unread(room)
             })
         });
@@ -438,19 +453,19 @@ fn replace<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
-fn room_name(name: Option<String>) -> String {
+pub(crate) fn room_name(name: Option<String>) -> String {
     name.unwrap_or_else(|| "Leerer Chat".into())
 }
 
 /// First letters of the first two words.
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let letters = name
         .split_whitespace()
         .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()));
     letters.take(2).flat_map(char::to_uppercase).collect()
 }
 
-fn disc(id: &str) -> Color {
+pub(crate) fn disc(id: &str) -> Color {
     let sum = id
         .bytes()
         .fold(0_u32, |sum, b| sum.wrapping_mul(31).wrapping_add(b.into()));

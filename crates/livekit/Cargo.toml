@@ -5,8 +5,10 @@ edition = "2024"
 description = "Sound and picture of a call through a LiveKit server"
 
 [features]
-# Websocket and UDP for the shell and the tests.
-pc = ["dep:tungstenite"]
+# Sockets and threads for the shell and the tests.
+pc = []
+# Measurements on the board.
+bench = []
 
 [[test]]
 name = "livekit"
@@ -28,7 +30,7 @@ sha2 = { version = "0.11", default-features = false }
 # Without its default: that is aws-lc, which does not build for the ESP32-P4.
 str0m = { version = "0.26.0", default-features = false }
 str0m-rust-crypto = "0.7"
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 zeroize = "1"
 
 [dev-dependencies]
