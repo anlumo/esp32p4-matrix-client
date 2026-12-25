@@ -10,7 +10,7 @@ use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::format::CodecConfig;
-use str0m::media::{MediaTime, Mid};
+use str0m::media::{KeyframeRequestKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
 
@@ -202,6 +202,14 @@ impl Peer {
         // It becomes packets when the time is handled, even if that was done just now.
         self.called = None;
         Ok(())
+    }
+
+    pub fn want_key_frame(&mut self, mid: Mid) {
+        if let Some(mut writer) = self.rtc.writer(mid)
+            && let Err(e) = writer.request_keyframe(None, KeyframeRequestKind::Pli)
+        {
+            debug!("no key frame: {e}");
+        }
     }
 
     /// Returns whether there was something to do. At one point in time only once, as

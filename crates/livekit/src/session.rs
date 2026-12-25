@@ -64,6 +64,8 @@ pub struct Frame {
     pub time: u64,
     /// Something is missing before this one.
     pub gap: bool,
+    /// A picture that stands for itself.
+    pub key: bool,
 }
 
 impl std::fmt::Debug for Frame {
@@ -92,6 +94,8 @@ pub enum Event {
         id: String,
     },
     Frame(Frame),
+    /// Somebody needs a picture that stands for itself in the video that we send.
+    KeyFrameWanted,
     /// It is over.
     Ended(End),
 }
@@ -179,6 +183,8 @@ pub struct Session {
     remotes: Vec<Remote>,
     /// The videos that the caller wants to see.
     watched: HashSet<String>,
+    /// The videos that need a picture that stands for itself.
+    incomplete: HashSet<String>,
     out: VecDeque<Output>,
 }
 
@@ -204,6 +210,7 @@ impl Session {
             locals: Vec::new(),
             remotes: Vec::new(),
             watched: HashSet::new(),
+            incomplete: HashSet::new(),
             out: VecDeque::new(),
         }
     }
@@ -254,6 +261,7 @@ impl Session {
     }
 
     fn on_time(&mut self, now: Instant) -> bool {
+        self.ask_for_key_frames(now);
         let mut busy = false;
         for side in SIDES {
             self.with_peer(side, now, |peer| {
@@ -310,11 +318,15 @@ impl Session {
     }
 
     fn media(&mut self, event: str0m::Event) {
-        let str0m::Event::MediaData(data) = event else {
-            return;
+        let data = match event {
+            str0m::Event::MediaData(data) => data,
+            str0m::Event::KeyframeRequest(_) => return self.event(Event::KeyFrameWanted),
+            _ => return,
         };
         let codec = match data.params.spec().codec {
             str0m::format::Codec::Opus => Codec::Opus,
+            str0m::format::Codec::Vp8 => Codec::Vp8,
+            str0m::format::Codec::H264 => Codec::H264,
             _ => return,
         };
         let here = |r: &&mut Remote| r.mid == Some(data.mid);
@@ -346,6 +358,7 @@ impl Session {
                     data: content,
                     time: data.time.numer(),
                     gap: std::mem::take(&mut remote.gap),
+                    key: data.is_keyframe(),
                 };
                 self.event(Event::Frame(frame));
             }
@@ -367,6 +380,39 @@ impl Session {
     /// The key of somebody else, for each of their identities.
     pub fn set_key(&mut self, identity: &str, index: u8, key: &[u8]) {
         self.decryptor.set_key(identity, index, key);
+        // A video that waited for the key goes on with the next whole picture.
+        let waits = |r: &&Remote| {
+            r.unreadable && r.track.kind == Kind::Video && r.track.identity == identity
+        };
+        let waiting = self.remotes.iter().filter(waits);
+        self.incomplete.extend(waiting.map(|r| r.track.id.clone()));
+    }
+
+    /// Ask for a picture that stands for itself, after a gap or for a new decoder. Not
+    /// for every frame: it is large, and the sender makes it for everybody.
+    pub fn want_key_frame(&mut self, id: &str) {
+        self.incomplete.insert(id.into());
+    }
+
+    fn ask_for_key_frames(&mut self, now: Instant) {
+        for id in std::mem::take(&mut self.incomplete) {
+            let mut remotes = self.remotes.iter();
+            let remote = remotes.find(|r| r.track.kind == Kind::Video && r.track.id == id);
+            if let Some(mid) = remote.and_then(|r| r.mid) {
+                self.with_peer(Side::Receive, now, |peer| {
+                    peer.want_key_frame(mid);
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// Send a picture, as H.264 with 00 00 01 or 00 00 00 01 before each unit. The first
+    /// one and those after [`Event::KeyFrameWanted`] have to stand for themselves and
+    /// bring their settings (SPS and PPS). Otherwise like `send_sound`.
+    pub fn send_picture(&mut self, frame: &[u8], time: Duration, now: Instant) {
+        let time = MediaTime::from_90khz(time.as_micros() as u64 * 9 / 100);
+        self.send(Codec::H264, frame, time, None, now);
     }
 
     /// Send an Opus packet that begins at this time, counted from any point. `level`: how

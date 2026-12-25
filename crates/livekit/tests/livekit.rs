@@ -65,6 +65,20 @@ fn play(call: &Call, pitch: f32) {
     });
 }
 
+/// Something that looks like H.264 for everybody but a decoder.
+fn picture(number: u32) -> Vec<u8> {
+    let key = number.is_multiple_of(10);
+    let mut frame = Vec::new();
+    if key {
+        frame.extend([0, 0, 0, 1, 0x67, 0x42, 0, 0x0a, 0xf8, 0x41, 0xa2]);
+        frame.extend([0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80]);
+    }
+    frame.extend([0, 0, 0, 1, if key { 0x65 } else { 0x41 }, 0x88, 0x84]);
+    // Several packets.
+    frame.extend((0..4000).map(|i: u32| (i * number) as u8 | 0x10));
+    frame
+}
+
 /// The pitch of a tone, by counting how often it goes up through zero.
 fn pitch(pcm: &[f32]) -> f32 {
     let ups = pcm.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
@@ -285,5 +299,58 @@ fn a_tone_gets_through_encrypted() {
     assert!((430.0..450.0).contains(&found), "{found}");
     for client in [&anna, &ben] {
         client.call.with(|s, _| s.leave());
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_video_gets_through() {
+    for encrypted in [true, false] {
+        let room = room("video");
+        let ben = Client::join_with(&room, "ben", encrypted, |s| {
+            s.publish(Kind::Video, (128, 96));
+            s.set_own_key(0, &[1; 32]);
+        });
+        let call = ben.call.clone();
+        std::thread::spawn(move || {
+            for i in 1..300 {
+                let time = Duration::from_millis(50) * i;
+                call.with(move |s, now| s.send_picture(&picture(i), time, now));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let anna = Client::join_with(&room, "anna", encrypted, |_| {});
+        let track = anna.track(Kind::Video);
+        std::thread::sleep(Duration::from_millis(500));
+        // Nobody has asked for it.
+        assert!(anna.events.try_recv().is_err());
+        let id = track.id.clone();
+        anna.call.with(move |s, _| s.watch(&id, true));
+        if encrypted {
+            std::thread::sleep(Duration::from_millis(500));
+            anna.call.with(|s, _| s.set_key("ben", 0, &[1; 32]));
+            ben.until("wish for a picture", |e| {
+                (e == Event::KeyFrameWanted).then_some(())
+            });
+        }
+        for i in 0..30 {
+            let frame = anna.until("picture", |e| match e {
+                Event::Frame(frame) => Some(frame),
+                _ => None,
+            });
+            assert_eq!((&frame.id, frame.codec), (&track.id, Codec::H264));
+            assert!(i > 0 || encrypted || frame.key);
+            let same = |n: &u32| {
+                let sent = picture(*n);
+                // The settings are changed a little on the way.
+                frame.data[frame.data.len() - 4003..] == sent[sent.len() - 4003..]
+            };
+            let number = (1..300).find(same).expect("another picture");
+            assert_eq!(frame.key, number.is_multiple_of(10));
+            assert!(i == 0 || !frame.gap);
+        }
+        for client in [&anna, &ben] {
+            client.call.with(|s, _| s.leave());
+        }
     }
 }
