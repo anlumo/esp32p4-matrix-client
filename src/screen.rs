@@ -154,7 +154,6 @@ impl Screen {
     }
 
     /// The next picture of the camera, or none any more.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub fn set_preview(&mut self, picture: Option<Picture>) {
         self.need_ppa(picture.is_some());
         self.uncovered |= picture.is_none() && self.preview.is_some();
@@ -166,7 +165,6 @@ impl Screen {
     }
 
     /// The next picture of somebody else, or none any more.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub fn set_shared(&mut self, picture: Option<Arc<Shared>>) {
         let area = |picture: &Option<Arc<Shared>>| picture.as_ref().map(|p| p.covers);
         self.uncovered |= self.shared.is_some() && area(&self.shared) != area(&picture);
@@ -175,6 +173,15 @@ impl Screen {
         self.shared = picture;
         self.shared_since = Instant::now();
         self.window.request_redraw();
+    }
+
+    pub fn hide_videos(&mut self) {
+        if self.preview.is_some() {
+            self.set_preview(None);
+        }
+        if self.shared.is_some() {
+            self.set_shared(None);
+        }
     }
 
     fn need_ppa(&mut self, needed: bool) {

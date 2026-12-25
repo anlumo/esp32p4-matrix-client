@@ -38,7 +38,7 @@ pub enum Request {
 pub struct SignalResponse {
     #[prost(
         oneof = "Response",
-        tags = "1, 2, 3, 4, 5, 6, 8, 9, 16, 17, 19, 20, 21, 22"
+        tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 16, 17, 19, 20, 21, 22"
     )]
     pub message: Option<Response>,
 }
@@ -61,6 +61,8 @@ pub enum Response {
     Leave(Leave),
     #[prost(message, tag = "9")]
     Mute(Mute),
+    #[prost(message, tag = "10")]
+    Speakers(SpeakersChanged),
     #[prost(string, tag = "16")]
     RefreshToken(String),
     #[prost(message, tag = "17")]
@@ -313,6 +315,22 @@ pub struct TrackUnpublished {
 pub struct ParticipantUpdate {
     #[prost(message, repeated, tag = "1")]
     pub participants: Vec<Participant>,
+}
+
+/// Only those for whom something is different.
+#[derive(Clone, PartialEq, Message)]
+pub struct SpeakersChanged {
+    #[prost(message, repeated, tag = "1")]
+    pub speakers: Vec<Speaker>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Speaker {
+    /// The participant.
+    #[prost(string, tag = "1")]
+    pub sid: String,
+    #[prost(bool, tag = "3")]
+    pub active: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

@@ -7,13 +7,15 @@ use std::rc::Rc;
 use p4m_sim::Sim;
 use p4m_ui::slint::{Color, ComponentHandle, ModelRc, VecModel};
 use p4m_ui::{
-    App, Backlight, Call, CallStep, Chat, DoNotDisturb, KeyboardInput, Login, MessageRow, Nav,
-    Network, Page, People, Person, Picture, RoomRow, TrustLevel, Verify, VerifyStep, Volume, Wifi,
-    WifiStep,
+    App, Backlight, Call, CallCamera, CallStep, Chat, DoNotDisturb, KeyboardInput, Login,
+    MessageRow, Nav, Network, Page, People, Person, Picture, RoomRow, TrustLevel, Verify,
+    VerifyStep, Volume, Wifi, WifiStep,
 };
 
 /// `StatusArea` in crates/ui/ui/status.slint.
-const AREA: (usize, usize, usize, usize) = (1240, 0, 40, 72);
+const AREA: (usize, usize, usize, usize) = (1240, 0, 40, 40);
+/// The rest of it, for the camera.
+const CAMERA_AREA: (usize, usize, usize, usize) = (1240, 40, 40, 32);
 /// `Theme.bg`, #0f1318 in the colours of the glass.
 const BACKGROUND: u16 = (0x0f >> 3) << 11 | (0x13 >> 2) << 5 | 0x18 >> 3;
 const LONG: &str = "Ein sehr langer Name, der über die ganze Breite des Bildschirms geht \
@@ -161,10 +163,43 @@ fn call(sim: &Sim, step: CallStep) {
     call.set_state(LONG.into());
     call.set_duration("1:03:05".into());
     call.set_small(false);
+    call.set_picture(false);
+    call.set_camera(CallCamera::Off);
+    call.set_with_video(false);
     call.set_step(step);
 }
 
-const PAGES: [(&str, Open); 36] = [
+fn video(sim: &Sim, step: CallStep, picture: bool, camera: CallCamera) {
+    call(sim, step);
+    let call = sim.app.global::<Call>();
+    call.set_picture(picture);
+    call.set_camera(camera);
+}
+
+const PAGES: [(&str, Open); 43] = [
+    ("video-incoming", |sim| {
+        call(sim, CallStep::Incoming);
+        sim.app.global::<Call>().set_with_video(true);
+    }),
+    ("video-later", |sim| {
+        video(sim, CallStep::Calling, false, CallCamera::Later)
+    }),
+    ("video-both", |sim| {
+        video(sim, CallStep::Talking, true, CallCamera::On)
+    }),
+    ("video-only-theirs", |sim| {
+        video(sim, CallStep::Talking, true, CallCamera::Off)
+    }),
+    ("video-only-ours", |sim| {
+        video(sim, CallStep::Talking, false, CallCamera::On)
+    }),
+    ("video-interrupted", |sim| {
+        video(sim, CallStep::Interrupted, true, CallCamera::On)
+    }),
+    ("video-small", |sim| {
+        video(sim, CallStep::Talking, true, CallCamera::On);
+        sim.app.global::<Call>().set_small(true);
+    }),
     ("call-incoming", |sim| call(sim, CallStep::Incoming)),
     ("call-calling", |sim| call(sim, CallStep::Calling)),
     ("call-waiting", |sim| call(sim, CallStep::Waiting)),
@@ -267,6 +302,14 @@ fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
         sim.app.global::<DoNotDisturb>().set_on(false);
         sim.draw();
         let off = sim.area(AREA);
+        let camera = sim.area(CAMERA_AREA);
+        let lit = camera.iter().filter(|&&p| p != BACKGROUND).count();
+        let is_on = {
+            let call = sim.app.global::<Call>();
+            call.get_step() != CallStep::None && call.get_camera() == CallCamera::On
+        };
+        assert_eq!(lit > 100, is_on, "{name}: {lit} pixels for the camera");
+        assert!(is_on || lit == 0, "{name} uses the place of the camera");
         assert!(
             off.iter().all(|&p| p == BACKGROUND),
             "{name} uses the status area"

@@ -61,6 +61,7 @@ pub fn command(
         ("ppa", []) => measure_ppa(),
         ("play", &[core, x, y, w, h, seconds, own, camera]) => {
             let area = Area { x, y, w, h };
+            let _shows = super::Shows::new();
             let seconds = Duration::from_secs(seconds as u64);
             let result = play(
                 core_number(core),

@@ -14,10 +14,11 @@ use p4m_client::api::{CERTIFICATE, Error, Http, ServerError};
 use p4m_client::client::Client;
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::Kv;
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::run::Net;
 use ruma::{OwnedRoomId, RoomId, UserId};
 
-use crate::calls::{Calls, Hearing, Speaking, View};
+use crate::calls::{Calls, Camera, Hearing, Picture, Player, Speaking, View};
 
 /// How long the server may hold a request for news.
 const POLL: Duration = Duration::from_secs(30);
@@ -35,6 +36,17 @@ pub trait Host: Send + Sync + 'static {
     /// Give a call the loudspeaker and the microphones, in tasks of its own. There is
     /// only one at a time.
     fn converse(&self, hearing: Hearing, speaking: Speaking);
+    /// Switch the camera on, show its picture on the screen and give it to `send`. It is
+    /// off again when the result is dropped.
+    fn camera(&self, send: Box<dyn FnMut(Picture) + Send>) -> Result<Box<dyn Camera>, String>;
+    /// Whether [`Self::player`] can show such a video.
+    fn plays(&self, codec: Codec) -> bool;
+    /// Show the video of somebody else. `want_key_frame` asks for a picture that stands
+    /// for itself.
+    fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>>;
+    /// Whether sound or the video of somebody else came too late since the last time,
+    /// because there is not enough time for everything.
+    fn is_late(&self) -> bool;
     /// Begin or stop to ring ([`p4m_sound::tones::Tone::Ring`]).
     fn ring(&self, on: bool);
 }
@@ -248,19 +260,29 @@ impl Matrix {
         self.send(Command::Logout);
     }
 
-    /// Call the others in a room or join their call. What happens then comes as
-    /// [`Update::Call`].
-    pub fn call(&self, room: &RoomId) {
+    /// Call the others in a room or join their call, with the camera or without. What
+    /// happens then comes as [`Update::Call`].
+    pub fn call(&self, room: &RoomId, camera: bool) {
         if let Some(client) = self.client() {
-            self.shared.calls.start(client, room);
+            self.shared.calls.start(client, room, camera);
         }
     }
 
     /// Take the call that rings.
-    pub fn accept_call(&self) {
+    pub fn accept_call(&self, camera: bool) {
         if let Some(room) = self.shared.calls.ringing() {
-            self.call(&room);
+            self.call(&room, camera);
         }
+    }
+
+    /// Switch the camera on or off during a call.
+    pub fn camera(&self, on: bool) {
+        self.shared.calls.camera(on);
+    }
+
+    /// Whether the call covers the screen or is only in the corner.
+    pub fn cover_screen(&self, covers: bool) {
+        self.shared.calls.cover_screen(covers);
     }
 
     pub fn decline_call(&self) {

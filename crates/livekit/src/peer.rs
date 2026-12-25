@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 use serde_json::Value;
+use str0m::bwe::Bitrate;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::format::CodecConfig;
@@ -22,6 +23,9 @@ const KEEP_VIDEO: usize = 200;
 /// Baseline 3.1 with and without the constraints, as all browsers know it.
 const H264_CONSTRAINED: u32 = 0x42e01f;
 const H264_BASELINE: u32 = 0x42001f;
+
+/// How much gets through to the server, before we know anything about it.
+const FIRST_GUESS: Bitrate = Bitrate::kbps(300);
 
 /// Below this nobody speaks.
 const QUIET: i8 = -60;
@@ -74,6 +78,9 @@ impl Peer {
             // Whoever plays the sound has a buffer of its own.
             .set_reordering_size_audio(2)
             .set_reordering_timeout_audio(Some(Duration::from_millis(60)));
+        if side == Side::Send {
+            config = config.enable_bwe(Some(FIRST_GUESS));
+        }
         codecs(side, config.codec_config());
         let mut rtc = config.build(now);
         rtc.add_local_candidate(Candidate::host(local, "udp")?);
@@ -202,6 +209,12 @@ impl Peer {
         // It becomes packets when the time is handled, even if that was done just now.
         self.called = None;
         Ok(())
+    }
+
+    /// Find out whether this much gets through.
+    pub fn look_for_bandwidth(&mut self, bits_per_second: u64) {
+        let wanted = Bitrate::bps(bits_per_second);
+        self.rtc.bwe().set_bitrate(Bitrate::ZERO, wanted);
     }
 
     pub fn want_key_frame(&mut self, mid: Mid) {

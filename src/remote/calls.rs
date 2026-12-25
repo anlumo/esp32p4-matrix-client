@@ -11,22 +11,31 @@
 //! - `crypto BYTES`: how long the encryption of packets of this size takes
 //! - `gaps`: buffers of 5 ms that came too late so far, for the loudspeaker and from the
 //!   microphones; the free memory
+//! - `room 1`: the camera of the next call shows the room; `room 0`: coloured bars, as
+//!   after every start, so that no test films somebody
+//! - `pictures`: of somebody else that got onto the glass so far, and how the camera's
+//!   last 10 s went
 //! - `load`: how busy the tasks were since the last time. It holds up everything for a
 //!   moment, so ask before and after a measurement.
 //!
 //! Answers are a line with the length in bytes, then the text.
 
 use std::io::{self, Write};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use esp_idf_svc::sys::EspError;
 use p4m_app::matrix::Matrix;
 use p4m_sound::meter::Meter;
 use p4m_sound::{STEP, VOICE_RATE, VOICE_STEP, level};
 
 use crate::board::audio;
+use crate::board::gcm::Gcm;
 use crate::board::load::Load;
+use crate::board::ov5647::Sensor;
+use crate::board::video::{Control, Video};
+use crate::screen::VIDEO_PICTURES;
 
 /// What the made-up microphone of Chromium beeps.
 const BEEP: u32 = 400;
@@ -41,6 +50,45 @@ static LOOP: Mutex<Option<[i16; VOICE_STEP]>> = Mutex::new(None);
 static ENERGY: Mutex<f32> = Mutex::new(0.0);
 /// Of the microphone, in -dB.
 static QUIET: AtomicU32 = AtomicU32::new(120);
+
+static ROOM: AtomicBool = AtomicBool::new(false);
+/// The bars are on, or the room may be seen.
+static MAY_SEND: AtomicBool = AtomicBool::new(false);
+/// Of the last call with a camera.
+static CAMERA: Mutex<Option<Arc<Control>>> = Mutex::new(None);
+
+pub fn camera_starts() {
+    MAY_SEND.store(false, Ordering::Relaxed);
+}
+
+pub fn may_send() -> bool {
+    MAY_SEND.load(Ordering::Relaxed)
+}
+
+pub fn camera_started(video: &Video) -> Result<(), EspError> {
+    *CAMERA.lock().unwrap() = Some(video.control.clone());
+    if !ROOM.load(Ordering::Relaxed) {
+        Sensor::find()?.show_bars()?;
+        // Those that the camera and the encoder have already are of the room.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    MAY_SEND.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The same as `srtp-256-encrypt`, in hardware.
+fn hardware(bytes: usize) -> String {
+    const ROUNDS: u32 = 500;
+    let (header, iv, content, right) = p4m_livekit::bench::sealed(bytes);
+    let mut packet = vec![0; right.len()];
+    let start = Instant::now();
+    let result = Gcm::new(&[7; 32]).and_then(|mut gcm| {
+        (0..ROUNDS).try_for_each(|_| gcm.encrypt(&iv, &header, &content, &mut packet))
+    });
+    let each = start.elapsed().as_secs_f32() * 1e6 / ROUNDS as f32;
+    let same = packet == right;
+    format!("hardware {each:.0}, the same: {same}, {result:?}")
+}
 
 pub fn heard(play: &[i16; STEP]) {
     let mut meter = METER.lock().unwrap();
@@ -100,10 +148,24 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
             format!("{level:.1} {share:.2} -{quiet}\n")
         }
         "energy" => format!("{:.9}\n", std::mem::take(&mut *ENERGY.lock().unwrap())),
-        "crypto" => p4m_livekit::bench::encryption(rest.parse().unwrap_or(80)) + "\n",
+        "crypto" => {
+            let bytes = rest.parse().unwrap_or(80);
+            let software = p4m_livekit::bench::encryption(bytes);
+            format!("{software}; {}\n", hardware(bytes))
+        }
         "gaps" => {
             let (out, missed) = audio::gaps();
             format!("{out} {missed} {}\n", super::memory())
+        }
+        "room" => {
+            ROOM.store(rest == "1", Ordering::Relaxed);
+            "ok\n".into()
+        }
+        "pictures" => {
+            let camera = CAMERA.lock().unwrap().clone();
+            let report = camera.map(|c| c.report.lock().unwrap().clone());
+            let drawn = VIDEO_PICTURES.load(Ordering::Relaxed);
+            format!("{drawn} {}\n", report.unwrap_or_default())
         }
         "load" => {
             let now = Load::now();

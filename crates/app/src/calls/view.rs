@@ -18,6 +18,29 @@ pub struct View {
     /// Since when we can talk.
     pub since: Option<Instant>,
     pub muted: bool,
+    /// Of an incoming call: the caller wants to see us.
+    pub with_video: bool,
+    pub camera: CameraState,
+    /// Who has the large picture, if there are videos in the call.
+    pub shown: Option<Shown>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraState {
+    #[default]
+    Off,
+    /// It goes on as soon as somebody else is in the call.
+    Later,
+    On,
+    /// The user wanted it, but it does not work.
+    Broken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub name: String,
+    /// Otherwise there is only the name to show.
+    pub picture: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +89,10 @@ pub(super) struct Progress {
     silent: Option<Instant>,
     since: Option<Instant>,
     pub muted: bool,
+    /// The user has pressed something that says so.
+    camera: bool,
+    camera_broken: bool,
+    pub shown: Option<Shown>,
 }
 
 impl Progress {
@@ -81,6 +108,32 @@ impl Progress {
             silent: None,
             since: None,
             muted: false,
+            camera: false,
+            camera_broken: false,
+            shown: None,
+        }
+    }
+
+    pub fn want_camera(&mut self, on: bool) {
+        (self.camera, self.camera_broken) = (on, false);
+    }
+
+    pub fn camera_failed(&mut self) {
+        (self.camera, self.camera_broken) = (false, true);
+    }
+
+    /// The only answer to the question whether the camera may be on: the user wants it,
+    /// and there is somebody to see it. It never is while a call only rings.
+    pub fn camera_may_be_on(&self) -> bool {
+        self.camera && !self.others.is_empty()
+    }
+
+    fn camera(&self) -> CameraState {
+        match (self.camera, self.camera_broken) {
+            _ if self.camera_may_be_on() => CameraState::On,
+            (true, _) => CameraState::Later,
+            (_, true) => CameraState::Broken,
+            _ => CameraState::Off,
         }
     }
 
@@ -90,6 +143,10 @@ impl Progress {
         self.met |= !self.others.is_empty();
         if self.others.is_empty() {
             self.silent = None;
+            if self.met {
+                // Whoever comes next, maybe much later, must not see us by surprise.
+                self.camera = false;
+            }
             if !self.direct {
                 return (None, Duration::MAX);
             }
@@ -129,6 +186,9 @@ impl Progress {
             others: self.others.clone(),
             since: self.since,
             muted: self.muted,
+            with_video: false,
+            camera: self.camera(),
+            shown: self.shown.clone(),
         }
     }
 }
@@ -202,6 +262,32 @@ mod tests {
         p.look(anna(), start + secs(200));
         let end = start + secs(200) + NO_MEDIA;
         assert_eq!(p.look(anna(), end).0, Some(Ending::Lost));
+    }
+
+    #[test]
+    fn the_camera_needs_the_user_and_somebody_to_see_it() {
+        let start = Instant::now();
+        let mut p = Progress::new("Familie".into(), false);
+        p.look(anna(), start);
+        assert_eq!(p.camera(), CameraState::Off);
+
+        let mut p = Progress::new("Familie".into(), false);
+        p.want_camera(true);
+        p.look(vec![], start);
+        assert!(!p.camera_may_be_on());
+        assert_eq!(p.camera(), CameraState::Later);
+        p.look(anna(), start);
+        assert_eq!((p.camera(), p.camera_may_be_on()), (CameraState::On, true));
+        // Everybody leaves, and an hour later somebody comes.
+        p.look(vec![], start + secs(60));
+        assert_eq!(p.camera(), CameraState::Off);
+        p.look(anna(), start + secs(3600));
+        assert!(!p.camera_may_be_on());
+
+        p.want_camera(true);
+        p.camera_failed();
+        assert_eq!(p.camera(), CameraState::Broken);
+        assert!(!p.camera_may_be_on());
     }
 
     #[test]

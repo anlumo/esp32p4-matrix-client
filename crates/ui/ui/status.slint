@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "widgets.slint";
+import { Call, CallCamera, CallStep } from "call.slint";
 
 // Nothing makes a sound by itself, and calls do not take over the screen.
 export global DoNotDisturb {
@@ -9,8 +10,8 @@ export global DoNotDisturb {
 }
 
 // Small icons at the top right, above all pages. It has no touch area, so touches
-// reach what is below. Every icon has its own place, whatever else is shown; there
-// is room for a second one below the moon.
+// reach what is below. Every icon has its own place, whatever else is shown: the moon,
+// and below it the camera, which nobody may overlook while it is on.
 export component StatusArea inherits Rectangle {
     width: Theme.status-width;
     height: 72px;
@@ -22,5 +23,14 @@ export component StatusArea inherits Rectangle {
         commands: Icons.moon;
         fill: self.color;
         stroke-width: 1px;
+    }
+    if Call.camera == CallCamera.on && Call.step != CallStep.none && Call.step != CallStep.over: Icon {
+        x: 8px;
+        y: 42px;
+        width: 24px;
+        height: 24px;
+        commands: Icons.video;
+        color: Theme.danger;
+        fill: self.color;
     }
 }

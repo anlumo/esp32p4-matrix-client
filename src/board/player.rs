@@ -28,6 +28,11 @@ const SHOW_AT_LEAST: Duration = Duration::from_millis(200);
 /// So often a key frame is requested until it comes.
 const ASK_EVERY: Duration = Duration::from_secs(1);
 
+/// Pictures handed to the screen, and those for which there was no time. Of all players,
+/// until somebody sets them back.
+pub static SHOWN: AtomicU32 = AtomicU32::new(0);
+pub static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
+
 struct Frame {
     data: Vec<u8>,
     gap: bool,
@@ -143,6 +148,7 @@ impl Work {
                 Ok(Some(picture)) => {
                     self.asked = None;
                     if late && self.shown.elapsed() < SHOW_AT_LEAST {
+                        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     self.shown = start;
@@ -150,11 +156,14 @@ impl Work {
                     match copy(&picture, &mut self.pictures, self.output.area) {
                         Ok(Some(copy)) => {
                             stats.shown += 1;
+                            SHOWN.fetch_add(1, Ordering::Relaxed);
                             stats.copying += start.elapsed();
                             (self.output.show)(copy);
                         }
                         // The screen is busy with all of them; it gets the next one.
-                        Ok(None) => {}
+                        Ok(None) => {
+                            LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(e) => error!("video: no memory for the pictures: {e}"),
                     }
                 }

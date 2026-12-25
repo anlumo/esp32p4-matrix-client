@@ -398,27 +398,34 @@ export component ChatView inherits Rectangle {
         Rectangle {
             y: 0;
             height: 76px;
+            property <length> buttons: Chat.invited ? 0px : Call.in-room > 0 ? 248px : 128px;
             Text {
                 x: 24px;
-                width: parent.width - 60px - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - (Chat.encrypted ? 24px : 0px);
+                width: parent.width - 60px - Theme.status-width - parent.buttons - (Chat.encrypted ? 24px : 0px);
                 text: Chat.title;
                 font-size: Theme.title;
                 color: Theme.text;
                 overflow: elide;
             }
             if Chat.encrypted: Icon {
-                x: parent.width - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - self.width;
+                x: parent.width - Theme.status-width - parent.buttons - self.width;
                 y: 25px;
                 width: 24px;
                 height: 24px;
                 commands: Icons.lock;
                 color: Theme.accent;
             }
+            if !Chat.invited: IconButton {
+                x: parent.width - Theme.status-width - parent.buttons + 4px;
+                commands: Icons.video;
+                enabled: Call.step == CallStep.none || Call.step == CallStep.over;
+                clicked => { composer.drop-focus(); Call.start(true); }
+            }
             if !Chat.invited && Call.in-room == 0: IconButton {
                 x: parent.width - Theme.status-width - self.width;
                 commands: Icons.phone;
                 enabled: Call.step == CallStep.none;
-                clicked => { composer.drop-focus(); Call.start(); }
+                clicked => { composer.drop-focus(); Call.start(false); }
             }
             if !Chat.invited && Call.in-room > 0: Button {
                 x: parent.width - Theme.status-width - self.width;
@@ -427,7 +434,7 @@ export component ChatView inherits Rectangle {
                 text: "Mitreden (" + Call.in-room + ")";
                 kind: ButtonKind.primary;
                 enabled: Call.step == CallStep.none || Call.step == CallStep.over;
-                clicked => { composer.drop-focus(); Call.start(); }
+                clicked => { composer.drop-focus(); Call.start(false); }
             }
             Rectangle {
                 y: parent.height - 1px;

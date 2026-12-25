@@ -51,6 +51,18 @@ pub fn encryption(bytes: usize) -> String {
     text
 }
 
+/// What the software makes of such a packet, to compare the hardware with: header, IV,
+/// content and result, with a key of 32 times 7.
+pub fn sealed(bytes: usize) -> ([u8; 20], [u8; 12], Vec<u8>, Vec<u8>) {
+    let content: Vec<u8> = (0..bytes).map(|i| (i * 7) as u8).collect();
+    let (header, iv) = ([0x80; 20], [1; 12]);
+    let mut packet = vec![0; bytes + 16];
+    let srtp = str0m_rust_crypto::default_provider().srtp_provider;
+    let mut gcm = srtp.aead_aes_256_gcm().create_cipher([7; 32], true);
+    gcm.encrypt(&iv, &header, &content, &mut packet).unwrap();
+    (header, iv, content, packet)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

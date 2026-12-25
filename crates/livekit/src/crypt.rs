@@ -79,6 +79,10 @@ impl Encryptor {
         self.key = Some((index, cipher(key)));
     }
 
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
     /// `None` without a key, and if a video has no picture in it.
     pub fn encrypt(&mut self, codec: Codec, frame: &[u8]) -> Option<Vec<u8>> {
         if codec != Codec::H264 {

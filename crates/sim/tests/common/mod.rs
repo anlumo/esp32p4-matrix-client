@@ -1,6 +1,8 @@
 //! What the tests of the whole app share.
 #![allow(dead_code)]
 
+pub mod calls;
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
