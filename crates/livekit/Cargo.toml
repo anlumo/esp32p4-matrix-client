@@ -1,0 +1,9 @@
+[package]
+name = "p4m-livekit"
+version = "0.1.0"
+edition = "2024"
+description = "Sound and picture of a call through a LiveKit server"
+
+[dependencies]
+log = "0.4"
+prost = "0.14"

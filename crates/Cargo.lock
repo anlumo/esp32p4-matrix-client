@@ -3554,6 +3554,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "p4m-livekit"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "prost",
+]
+
+[[package]]
 name = "p4m-rtc"
 version = "0.1.0"
 dependencies = [
