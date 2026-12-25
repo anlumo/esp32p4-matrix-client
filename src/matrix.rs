@@ -1,8 +1,8 @@
 //! What the Matrix client needs from the board: network, flash and tasks.
 
+use p4m_core::channel::Sender;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys::*;

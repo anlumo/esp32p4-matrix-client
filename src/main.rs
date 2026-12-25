@@ -18,9 +18,9 @@ mod tasks;
 mod videos;
 mod wifi;
 
+use p4m_core::channel::{RecvTimeoutError, channel};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::*;
@@ -50,7 +50,7 @@ pub enum Event {
     Matrix(Update),
     /// The pixels on the glass, for a screenshot.
     #[cfg(feature = "remote")]
-    Shot(std::sync::mpsc::Sender<Vec<u8>>),
+    Shot(p4m_core::channel::Sender<Vec<u8>>),
     /// What the camera sees, to lie on top of the screen.
     Preview(Option<board::ppa::Picture>),
     /// The video of somebody else, to lie on top of the screen.
@@ -62,6 +62,7 @@ fn main() {
     esp_idf_svc::log::EspLogger::initialize_default();
     info!("=== Matrix client {} ===", env!("CARGO_PKG_VERSION"));
     clock::start_at_build_time();
+    p4m_livekit::aes::use_hardware(board::gcm::hardware);
 
     let settings = Settings::open().expect("open the settings");
     let display = Display::new().expect("set up the display");

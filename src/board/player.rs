@@ -2,7 +2,7 @@
 //! the pictures over, and the PPA scales and turns them when the screen is drawn.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use p4m_core::channel::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ pub struct Output {
 
 /// Runs until this is dropped.
 pub struct Player {
-    frames: Option<SyncSender<Frame>>,
+    frames: Option<Sender<Frame>>,
     waiting: Arc<AtomicU32>,
     /// A frame was left out because the decoder is too slow.
     gap: bool,
@@ -57,7 +57,7 @@ pub struct Player {
 
 impl Player {
     pub fn start(core: Core, output: Output) -> Result<Self, EspError> {
-        let (frames, inbox) = sync_channel(WAITING);
+        let (frames, inbox) = channel();
         let waiting = Arc::new(AtomicU32::new(0));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let work = Work {
@@ -96,17 +96,15 @@ impl Player {
     pub fn push(&mut self, data: Vec<u8>, gap: bool) {
         let Some(frames) = &self.frames else { return };
         let gap = gap || self.gap;
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-        self.gap = match frames.try_send(Frame { data, gap }) {
-            Ok(()) => false,
-            Err(e) => {
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
-                if matches!(e, TrySendError::Full(_)) && !self.gap {
-                    warn!("video: the decoder is too slow");
-                }
-                true
+        if self.waiting.load(Ordering::Relaxed) as usize >= WAITING {
+            if !self.gap {
+                warn!("video: the decoder is too slow");
             }
-        };
+            self.gap = true;
+            return;
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        self.gap = frames.send(Frame { data, gap }).is_err();
     }
 
     /// What was done since the last call.

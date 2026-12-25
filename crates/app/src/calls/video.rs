@@ -1,8 +1,8 @@
 //! The videos of a call. A task of their own has the camera, so that it goes off at once
 //! when the call is over, whatever the network does at that moment.
 
+use p4m_core::channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,7 @@ impl Videos {
             }
             Event::Gone { id } => self.stage.lock().unwrap().gone(&id),
             Event::Speaks { identity, on } => {
+                log::debug!("call: {identity} speaks: {on}");
                 self.stage.lock().unwrap().speaks(&identity, on, now);
             }
             Event::KeyFrameWanted => {

@@ -3,12 +3,12 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use log::warn;
+use p4m_core::channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error, HandshakeError, Message, WebSocket};
@@ -298,8 +298,8 @@ fn talk(
                 Ok(message) => websocket
                     .send(Message::Binary(message.into()))
                     .map_err(|e| failed(&e))?,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
                     let _ = websocket.close(None);
                     let _ = websocket.flush();
                     return Ok(());

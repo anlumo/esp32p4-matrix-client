@@ -4417,6 +4417,7 @@ dependencies = [
  "hmac",
  "log",
  "p256",
+ "p4m-core",
  "prost",
  "ropus",
  "serde_json",
@@ -6015,8 +6016,6 @@ dependencies = [
 [[package]]
 name = "sonora-simd"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f939d8e63a2a0baa7555294d7b09c5e3d382f28358755b920e13ad527658c8fa"
 dependencies = [
  "cpufeatures",
 ]

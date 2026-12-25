@@ -1,7 +1,7 @@
 //! What the app needs from the PC: network, tasks, and made-up sound for calls.
 
+use p4m_core::channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

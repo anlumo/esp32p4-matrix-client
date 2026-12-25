@@ -64,7 +64,9 @@ impl Default for Decoder {
 impl Decoder {
     /// Adds the sound of a packet to `out`. A broken packet counts as lost.
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<i16>) {
-        if !self.run(packet, LONGEST, DecodeMode::Normal, out) {
+        // Not `LONGEST` for all: what is not needed would still be filled with zeros.
+        let most = duration(packet).unwrap_or(LONGEST);
+        if !self.run(packet, most, DecodeMode::Normal, out) {
             self.conceal(PACKET, out);
         }
     }

@@ -12,7 +12,6 @@ macro_rules! camera_modules {
 pub mod audio;
 camera_modules!(camera, h264, memory, ov5647, player, ppa, video);
 pub mod display;
-#[cfg(feature = "remote")]
 pub mod gcm;
 #[cfg(feature = "remote")]
 pub mod load;

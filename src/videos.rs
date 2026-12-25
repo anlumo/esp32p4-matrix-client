@@ -1,8 +1,8 @@
 //! The videos of a call: our camera, and the picture of somebody else. Both lie on top of
 //! what Slint draws.
 
+use p4m_core::channel::Sender;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use esp_idf_svc::hal::cpu::Core;

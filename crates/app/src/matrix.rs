@@ -4,8 +4,8 @@
 //! waits for news from the server. Both report with [`Update`]s, and the screens
 //! then read the rooms from the client.
 
+use p4m_core::channel::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 

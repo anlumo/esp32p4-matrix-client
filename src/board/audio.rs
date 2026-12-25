@@ -1,8 +1,8 @@
 //! Loudspeaker (ES8311) and microphones (ES7210), both on one I2S port. The order
 //! and the values of the registers are those of Espressif's `esp_codec_dev`.
 
+use p4m_core::channel::{RecvTimeoutError, channel};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -415,7 +415,7 @@ impl Audio {
         let (to_talk, voices) = channel::<[i16; VOICE_STEP]>();
         let _ = to_loudspeaker.send([0; STEP]);
         let work = move || {
-            for voice in voices {
+            for voice in voices.iter() {
                 let mut sound = [0; STEP];
                 if !listen(&mut sound) || to_loudspeaker.send(sound).is_err() {
                     break;

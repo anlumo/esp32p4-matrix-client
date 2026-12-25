@@ -1,6 +1,7 @@
 //! Logic of the Matrix client that needs no hardware, so `cargo test` covers it
 //! on the PC.
 
+pub mod channel;
 pub mod clock;
 pub mod kv;
 pub mod portal;

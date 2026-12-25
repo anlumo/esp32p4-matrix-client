@@ -66,3 +66,76 @@ impl Task<'_> {
 pub fn unused_stack() -> usize {
     unsafe { uxTaskGetStackHighWaterMark(core::ptr::null_mut()) as usize }
 }
+
+/// ESP-IDF cleans up the thread-local values of a thread that ends (pthread_local_storage.c).
+/// It forgets those without a destructor as they come, while other values still have theirs
+/// to run. The standard library keeps the handle of the thread in such a value and wants to
+/// drop it at the very end, so every thread left about 200 bytes behind, half of them in the
+/// internal memory. This runs all destructors first.
+mod cleanup {
+    use core::ffi::c_void;
+    use core::ptr::null_mut;
+
+    use esp_idf_svc::sys::*;
+
+    /// PTHREAD_TLS_INDEX
+    const INDEX: BaseType_t = 0;
+
+    /// `value_entry_t` and `key_entry_t`
+    #[repr(C)]
+    struct Value {
+        key: u32,
+        value: *mut c_void,
+        next: *mut Value,
+    }
+    #[repr(C)]
+    struct Key {
+        key: u32,
+        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+        next: *mut Key,
+    }
+
+    unsafe extern "C" {
+        /// Only grows, at the front, unless a key is deleted. Nobody does that here.
+        static s_keys: *mut Key;
+        #[link_name = "__real_pthread_internal_local_storage_destructor_callback"]
+        fn original(task: TaskHandle_t);
+    }
+
+    unsafe fn destructor(key: u32) -> Option<unsafe extern "C" fn(*mut c_void)> {
+        unsafe {
+            let mut known = s_keys;
+            while !known.is_null() {
+                if (*known).key == key {
+                    return (*known).destructor;
+                }
+                known = (*known).next;
+            }
+        }
+        None
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn __wrap_pthread_internal_local_storage_destructor_callback(
+        task: TaskHandle_t,
+    ) {
+        unsafe {
+            let first = pvTaskGetThreadLocalStoragePointer(task, INDEX).cast::<*mut Value>();
+            let mut link = first;
+            // A destructor may add and remove values, so start again after each one.
+            while !link.is_null() && !(*link).is_null() {
+                let entry = *link;
+                let Some(destructor) = destructor((*entry).key) else {
+                    link = &raw mut (*entry).next;
+                    continue;
+                };
+                *link = (*entry).next;
+                (*entry).next = null_mut();
+                destructor((*entry).value);
+                free(entry.cast());
+                link = first;
+            }
+            original(task);
+        }
+    }
+}

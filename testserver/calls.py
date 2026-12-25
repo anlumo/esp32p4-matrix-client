@@ -49,8 +49,8 @@ async () => {
 class Caller(Element):
     """Element Web that can hold calls."""
 
-    def __init__(self, playwright, name):
-        super().__init__(playwright)
+    def __init__(self, playwright, name, *more):
+        super().__init__(playwright, *more)
         self.name = name
         self.context.add_init_script(SPY)
 

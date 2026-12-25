@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::sync::mpsc::channel;
+use p4m_core::channel::channel;
 use std::time::{Duration, Instant};
 
 use common::store;

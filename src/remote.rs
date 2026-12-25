@@ -19,13 +19,15 @@
 //!   another connection
 
 pub mod calls;
+mod profile;
 mod sound;
 mod video;
 
+use p4m_core::channel::{RecvTimeoutError, Sender, channel};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, TrySendError, channel, sync_channel};
+use std::sync::mpsc::{TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

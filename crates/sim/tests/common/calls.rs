@@ -1,6 +1,6 @@
 //! Two of our own apps in a call: one with screens, one without.
 
-use std::sync::mpsc::{channel, Receiver};
+use p4m_core::channel::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

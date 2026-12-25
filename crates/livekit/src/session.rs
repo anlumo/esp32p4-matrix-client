@@ -13,6 +13,7 @@ use str0m::change::SdpPendingOffer;
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 
+use crate::aes;
 use crate::cert::certificate;
 use crate::crypt::{Codec, Decryptor, Encryptor};
 use crate::h264;
@@ -224,7 +225,7 @@ impl Session {
     pub fn new(server: &str, token: &str, encrypted: bool, now: Instant) -> Self {
         Self {
             signal: Signal::new(server, token, now),
-            crypto: Arc::new(str0m_rust_crypto::default_provider()),
+            crypto: Arc::new(aes::provider()),
             cert: certificate(),
             encrypted,
             encryptor: Encryptor::new(),
