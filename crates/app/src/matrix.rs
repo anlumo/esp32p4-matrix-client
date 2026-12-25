@@ -2,7 +2,8 @@
 //!
 //! One task does what the screens ask for, one at a time and in order; another one
 //! waits for news from the server. Both report with [`Update`]s, and the screens
-//! then read the rooms from the client.
+//! then read the rooms from the client. A third one stores what the user writes,
+//! which must not wait for the other two.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -100,6 +101,23 @@ enum Command {
     Logout,
 }
 
+/// What happens in the store for the user's own texts.
+enum Outbox {
+    /// Just written: store it, then send it.
+    Keep {
+        client: Arc<Client>,
+        room: OwnedRoomId,
+        transaction: String,
+        text: String,
+    },
+    /// Failed, and the user does not want it any more.
+    Drop {
+        client: Arc<Client>,
+        room: OwnedRoomId,
+        transaction: String,
+    },
+}
+
 struct Shared {
     host: Arc<dyn Host>,
     kv: Arc<Kv>,
@@ -109,6 +127,7 @@ struct Shared {
     /// Counts how often the network came up, to end a pause early.
     network: (Mutex<u32>, Condvar),
     commands: Sender<Command>,
+    outbox: Sender<Outbox>,
     /// `Command::ExchangeKeys` is on its way.
     exchanging: AtomicBool,
     /// What the screens know already.
@@ -126,6 +145,7 @@ impl Matrix {
     /// Start the task. It does nothing before [`Self::network_is_up`].
     pub fn start(host: Arc<dyn Host>, kv: Arc<Kv>, device_name: String) -> Self {
         let (commands, inbox) = channel();
+        let (outbox, texts) = channel();
         let shared = Arc::new(Shared {
             host: host.clone(),
             kv,
@@ -133,6 +153,7 @@ impl Matrix {
             client: Default::default(),
             network: Default::default(),
             commands,
+            outbox,
             exchanging: Default::default(),
             reported: Default::default(),
             calls: Calls::new(host.clone()),
@@ -143,6 +164,8 @@ impl Matrix {
             failures: 0,
         };
         host.spawn("matrix", Box::new(move || worker.run(inbox)));
+        let to = shared.clone();
+        host.spawn("outbox", Box::new(move || keep_texts(&to, texts)));
         Self { shared }
     }
 
@@ -175,11 +198,28 @@ impl Matrix {
         });
     }
 
-    /// Put the text on the screen at once and send it in the background.
+    /// Put the text on the screen at once, store it and send it when its turn comes.
     pub fn send_text(&self, room: &OwnedRoomId, text: String) {
-        let transaction = self.client().and_then(|c| c.prepare_text(room, &text));
-        if let Some(transaction) = transaction {
-            self.deliver(room, transaction, text);
+        let Some(client) = self.client() else { return };
+        if let Some(transaction) = client.prepare_text(room, &text) {
+            let _ = self.shared.outbox.send(Outbox::Keep {
+                client,
+                room: room.clone(),
+                transaction,
+                text,
+            });
+        }
+    }
+
+    /// Take a message that failed off the screen and out of the store.
+    pub fn drop_unsent(&self, room: &OwnedRoomId, transaction: &str) {
+        let Some(client) = self.client() else { return };
+        if client.drop_unsent(room, transaction) {
+            let _ = self.shared.outbox.send(Outbox::Drop {
+                client,
+                room: room.clone(),
+                transaction: transaction.into(),
+            });
         }
     }
 
@@ -364,6 +404,35 @@ impl Shared {
         let count = count.lock().unwrap();
         let before = *count;
         let _ = wake.wait_timeout_while(count, time, |now| *now == before);
+    }
+}
+
+/// Store the texts as they come, then have them sent. Not in the task that draws: when
+/// the store moves to its other half, writing takes many seconds.
+fn keep_texts(shared: &Shared, texts: Receiver<Outbox>) {
+    for change in texts {
+        match change {
+            Outbox::Keep {
+                client,
+                room,
+                transaction,
+                text,
+            } => {
+                if let Err(e) = client.keep_text(&room, &transaction, &text) {
+                    warn!("keeping an unsent message: {e}");
+                }
+                let _ = shared.commands.send(Command::Deliver {
+                    room,
+                    transaction,
+                    text,
+                });
+            }
+            Outbox::Drop {
+                client,
+                room,
+                transaction,
+            } => client.forget_text(&room, &transaction),
+        }
     }
 }
 

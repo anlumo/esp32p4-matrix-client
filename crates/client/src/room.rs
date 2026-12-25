@@ -390,6 +390,15 @@ impl Room {
         message.state = SendState::Sending;
         Some(text.clone())
     }
+
+    /// The user does not want a failed message any more. False if there is none.
+    pub fn drop_unsent(&mut self, transaction: &str) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|m| {
+            m.state != SendState::Failed || m.transaction.as_deref() != Some(transaction)
+        });
+        self.messages.len() < before
+    }
 }
 
 /// The message that an event replaces, and the new content.
@@ -601,8 +610,12 @@ mod tests {
         assert_eq!(bodies(&room), ["mine"]);
         assert_eq!(room.retry("t1").as_deref(), Some("mine"));
         assert_eq!(room.messages()[0].state, SendState::Sending);
-        // It is on its way: a second tap does not send it twice.
+        // It is on its way: a second tap does not send it twice, and it stays.
         assert_eq!(room.retry("t1"), None);
+        assert!(!room.drop_unsent("t1"));
+        room.sent("t1", None);
+        assert!(room.drop_unsent("t1"));
+        assert!(room.messages().is_empty());
     }
 
     #[test]
