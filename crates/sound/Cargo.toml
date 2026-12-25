@@ -1,0 +1,17 @@
+[package]
+name = "p4m-sound"
+version = "0.1.0"
+edition = "2024"
+description = "Sound of a call without the hardware: echo cancellation, Opus, jitter buffer"
+
+[features]
+# Two computer voices, for tests (tools/make_speech.py).
+speech = []
+
+[dependencies]
+log = "0.4"
+ropus = "0.14"
+sonora = "0.3"
+
+[dev-dependencies]
+p4m-sound = { path = ".", features = ["speech"] }
