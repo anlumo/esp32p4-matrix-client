@@ -4,7 +4,7 @@
 //! Commands are lines, on the serial console or on TCP port 4211:
 //! `tap X Y`, `down X Y`, `up`, and only on TCP `shot`, which answers with the
 //! 720x1280 RGB565 pixels of the glass. `get URL` tests the network. `audio ...` is in
-//! src/remote/sound.rs.
+//! src/remote/sound.rs, `video ...` in src/remote/video.rs.
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
 //! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs),
@@ -15,6 +15,7 @@
 //! - `camera bitrate KBITS`, `camera key`: change that video, from another connection
 
 mod sound;
+mod video;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -86,8 +87,13 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
     // A PC that is gone must not keep the camera on.
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // By reference: lwIP cannot duplicate a socket for `try_clone`.
-    for line in BufReader::new(stream).lines() {
-        let line = line?;
+    let mut from = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let line = line.trim_end();
         if line.trim() == "shot" {
             let (tx, rx) = channel();
             let _ = events.send(Event::Shot(tx));
@@ -97,11 +103,12 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
             camera(line, stream, events)?;
         } else if let Some(what) = line.strip_prefix("audio ") {
             sound::command(what, &mut stream)?;
+        } else if let Some(what) = line.strip_prefix("video ") {
+            video::command(what, &mut from, stream, events)?;
         } else {
-            command(&line, events);
+            command(line, events);
         }
     }
-    Ok(())
 }
 
 /// The video that runs.

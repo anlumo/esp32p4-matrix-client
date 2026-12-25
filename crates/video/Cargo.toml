@@ -1,0 +1,12 @@
+[package]
+name = "p4m-video"
+version = "0.1.0"
+edition = "2024"
+description = "Video of the others in a call without the hardware: VP8 to pictures"
+
+[dependencies]
+# Pure Rust, (MIT OR Apache-2.0) AND BSD-3-Clause: its NOTICE has to go along with the
+# firmware. Chosen by measuring on the board, 320x180 at 160 kbit/s, per picture:
+# this one 24 ms, fabric_vp8 29, filmcraft-vp8 41, libvpx (C, 118 KB) 21. In vendor/ it
+# has kernels for the vector unit of the ESP32-P4, and takes 9 ms.
+vp8-decoder = "0.1.3"

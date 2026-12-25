@@ -1,5 +1,5 @@
 //! The PPA (pixel processing accelerator) scales, turns and converts pictures of the
-//! camera without the CPU.
+//! camera and of the others in a call without the CPU.
 //!
 //! The camera is mounted on its side: its pictures are 1280x720, and upright they are
 //! 720x1280. Everything here comes out upright. Sizes are in sixteenths of that, because
@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use esp_idf_svc::sys::*;
 
-use super::camera::{Frame, HEIGHT, WIDTH};
+use super::camera::{HEIGHT, WIDTH};
 use super::check;
-use super::display::PANEL_H;
+use super::display::{PANEL_H, PANEL_W};
 use super::memory::DmaBuffer;
 
 /// A small picture for the screen, already turned to the panel's orientation (RGB565).
@@ -45,6 +45,62 @@ impl Picture {
     }
 }
 
+/// A part of the turned screen, in pixels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// A picture of somebody else, upright, in the format of the camera. The PPA draws it
+/// straight into the framebuffer, because large pictures take the CPU long to copy.
+pub struct Shared {
+    pixels: DmaBuffer,
+    width: usize,
+    height: usize,
+    /// How much larger it gets on the screen.
+    sixteenths: usize,
+    /// What it covers there.
+    pub covers: Area,
+}
+
+impl Shared {
+    /// In the middle of `area`, as large as it fits. Width and height have to be even.
+    pub fn new((width, height): (usize, usize), area: Area) -> Result<Self, EspError> {
+        let scale = (area.w * 16 / width).min(area.h * 16 / height).max(1);
+        let (w, h) = (width * scale / 16, height * scale / 16);
+        Ok(Self {
+            pixels: DmaBuffer::new(width * height * 3 / 2)?,
+            width,
+            height,
+            sixteenths: scale,
+            covers: Area {
+                x: area.x + area.w.saturating_sub(w) / 2,
+                y: area.y + area.h.saturating_sub(h) / 2,
+                w,
+                h,
+            },
+        })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// The PPA's driver writes the cache back.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// The lines of the panel that it covers.
+    pub fn lines(&self) -> core::ops::Range<usize> {
+        let end = PANEL_H.saturating_sub(self.covers.x);
+        end.saturating_sub(self.covers.w)..end
+    }
+}
+
 /// For a small preview the PPA reads only every third line of the camera's picture: that
 /// takes a third of the time, and U and V lines still take turns.
 const SKIP: usize = 3;
@@ -73,11 +129,33 @@ impl Ppa {
         Ok(Self(client))
     }
 
+    /// Into a framebuffer. Of the lines that `picture` covers, nothing may be left in the
+    /// cache only: the driver throws that away.
+    pub fn show(&self, picture: &Shared, buffer: &mut [u16]) -> Result<(), EspError> {
+        assert!(buffer.len() == PANEL_W * PANEL_H);
+        let scale = picture.sixteenths as f32 / 16.0;
+        let mut job = job(&picture.pixels, (picture.width, picture.height), scale);
+        job.out.buffer = buffer.as_mut_ptr().cast();
+        job.out.buffer_size = size_of_val(buffer) as u32;
+        job.out.pic_w = PANEL_W as u32;
+        job.out.pic_h = PANEL_H as u32;
+        job.out.block_offset_x = picture.covers.y as u32;
+        job.out.block_offset_y = picture.lines().start as u32;
+        job.out.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_RGB565;
+        // Counter-clockwise, as Slint's `Rotate270` in screen.rs.
+        job.rotation_angle = ppa_srm_rotation_angle_t_PPA_SRM_ROTATION_ANGLE_90;
+        self.run(&job)
+    }
+
     /// Mirrored, as everybody knows their own face. `None` while the screen still uses
     /// `picture`.
-    pub fn draw(&self, frame: &Frame, picture: &mut Arc<Picture>) -> Option<Result<(), EspError>> {
+    pub fn draw(
+        &self,
+        frame: &DmaBuffer,
+        picture: &mut Arc<Picture>,
+    ) -> Option<Result<(), EspError>> {
         let picture = Arc::get_mut(picture)?;
-        let mut job = job(frame, picture.w as f32 / WIDTH as f32);
+        let mut job = job(frame, (WIDTH, HEIGHT), picture.w as f32 / WIDTH as f32);
         if job.scale_y * SKIP as f32 <= 1.0 {
             // Lines that are three times as long, of which only the first part is used
             job.in_.pic_w *= SKIP as u32;
@@ -100,12 +178,12 @@ impl Ppa {
     /// so that others can read what is held into the camera.
     pub fn turn(
         &self,
-        frame: &Frame,
+        frame: &DmaBuffer,
         to: &mut DmaBuffer,
         sixteenths: usize,
     ) -> Result<(), EspError> {
         let (width, height) = video_size(sixteenths);
-        let mut job = job(frame, sixteenths as f32 / 16.0);
+        let mut job = job(frame, (WIDTH, HEIGHT), sixteenths as f32 / 16.0);
         // What the rounded width has less is cut off on both sides.
         let used = width * 16 / sixteenths;
         job.in_.block_h = used as u32;
@@ -125,15 +203,15 @@ impl Ppa {
     }
 }
 
-/// The whole picture of the camera, only scaled.
-fn job(frame: &Frame, scale: f32) -> ppa_srm_oper_config_t {
+/// The whole picture, only scaled.
+fn job(pixels: &DmaBuffer, (w, h): (usize, usize), scale: f32) -> ppa_srm_oper_config_t {
     // SAFETY: zeros are valid, and mean BT.601 with values from 16 to 235.
     let mut job: ppa_srm_oper_config_t = unsafe { core::mem::zeroed() };
-    job.in_.buffer = frame.pixels().start().cast();
-    job.in_.pic_w = WIDTH as u32;
-    job.in_.pic_h = HEIGHT as u32;
-    job.in_.block_w = WIDTH as u32;
-    job.in_.block_h = HEIGHT as u32;
+    job.in_.buffer = pixels.start().cast();
+    job.in_.pic_w = w as u32;
+    job.in_.pic_h = h as u32;
+    job.in_.block_w = w as u32;
+    job.in_.block_h = h as u32;
     job.in_.__bindgen_anon_1.srm_cm = ppa_srm_color_mode_t_PPA_SRM_COLOR_MODE_YUV420;
     job.scale_x = scale;
     job.scale_y = scale;

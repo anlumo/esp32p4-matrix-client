@@ -3881,6 +3881,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "p4m-video"
+version = "0.1.0"
+dependencies = [
+ "vp8-decoder",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6194,6 +6201,13 @@ dependencies = [
  "thiserror 2.0.24",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "vp8-decoder"
+version = "0.1.3"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

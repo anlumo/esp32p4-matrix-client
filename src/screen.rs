@@ -3,8 +3,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::sys::{uxTaskPriorityGet, vTaskPrioritySet};
 use log::info;
 use p4m_ui::slint::platform::software_renderer::{
     MinimalSoftwareWindow, RenderingRotation, RepaintBufferType, Rgb565Pixel,
@@ -17,7 +19,8 @@ use p4m_ui::slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformErro
 use p4m_ui::{App, KeyboardInput};
 
 use crate::board::display::{Display, PANEL_H, PANEL_W};
-use crate::board::ppa::Picture;
+use crate::board::player;
+use crate::board::ppa::{Picture, Ppa, Shared};
 
 struct Board {
     window: Rc<MinimalSoftwareWindow>,
@@ -38,6 +41,12 @@ impl Platform for Board {
 const LONG_PRESS: Duration = Duration::from_secs(3);
 /// How far a "still" finger may wander, in pixels.
 const LONG_PRESS_RANGE: f32 = 24.0;
+/// While the video of somebody else moves at least this often, the preview is drawn along
+/// with it. On its own it would have the large picture scaled again each time.
+const VIDEO_MOVES: Duration = Duration::from_millis(100);
+
+/// New pictures of somebody else that got onto the glass, for tests.
+pub static VIDEO_PICTURES: AtomicU32 = AtomicU32::new(0);
 
 /// Drawing times, logged every few seconds while something moves.
 struct Stats {
@@ -56,7 +65,12 @@ pub struct Screen {
     resting: Cell<Option<(LogicalPosition, Instant)>>,
     /// Lies on top of what Slint draws.
     preview: Option<Arc<Picture>>,
-    /// The preview is gone. Slint does not know what was below it.
+    /// The same with the video of somebody else, below the preview.
+    shared: Option<Arc<Shared>>,
+    shared_since: Instant,
+    shared_is_new: bool,
+    ppa: Option<Ppa>,
+    /// One of them is gone. Slint does not know what was below it.
     uncovered: bool,
     stats: Stats,
 }
@@ -89,6 +103,10 @@ impl Screen {
             pointer: Cell::new(None),
             resting: Cell::new(None),
             preview: None,
+            shared: None,
+            shared_since: Instant::now(),
+            shared_is_new: false,
+            ppa: None,
             uncovered: false,
             stats: Stats {
                 since: Instant::now(),
@@ -139,7 +157,25 @@ impl Screen {
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub fn set_preview(&mut self, picture: Option<Arc<Picture>>) {
         self.uncovered |= picture.is_none() && self.preview.is_some();
+        let along = self.shared.is_some() && self.shared_since.elapsed() < VIDEO_MOVES;
+        if picture.is_none() || !along {
+            self.window.request_redraw();
+        }
         self.preview = picture;
+    }
+
+    /// The next picture of somebody else, or none any more.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    pub fn set_shared(&mut self, picture: Option<Arc<Shared>>) {
+        let area = |picture: &Option<Arc<Shared>>| picture.as_ref().map(|p| p.covers);
+        self.uncovered |= self.shared.is_some() && area(&self.shared) != area(&picture);
+        if self.ppa.is_none() && picture.is_some() {
+            // An error is in the log.
+            self.ppa = Ppa::new().ok();
+        }
+        self.shared_is_new = picture.is_some();
+        self.shared = picture;
+        self.shared_since = Instant::now();
         self.window.request_redraw();
     }
 
@@ -155,8 +191,16 @@ impl Screen {
     /// Bring the glass up to date. Returns how long the loop may sleep.
     pub fn update(&mut self) -> Duration {
         update_timers_and_animations();
+        // Before the decoder on the same core, or drawing would wait for it several times
+        // for each picture. It is mostly the PPA that works.
+        let priority = self.shared.is_some().then(|| unsafe {
+            let before = uxTaskPriorityGet(core::ptr::null_mut());
+            vTaskPrioritySet(core::ptr::null_mut(), u32::from(player::PRIORITY) + 1);
+            before
+        });
         let display = &mut self.display;
         let preview = self.preview.as_deref();
+        let shared = self.shared.as_deref().zip(self.ppa.as_ref());
         let uncovered = core::mem::take(&mut self.uncovered);
         let mut drawing = Duration::ZERO;
         let drawn = self.window.clone().draw_if_needed(|renderer| {
@@ -181,6 +225,13 @@ impl Screen {
             let (top, size) = (region.bounding_box_origin(), region.bounding_box_size());
             let mut lines = top.y as usize..(top.y as usize + size.height as usize).min(PANEL_H);
             // Always, because the other buffer has an older picture there.
+            if let Some((picture, ppa)) = shared {
+                display.paint_shared(ppa, picture, &lines);
+                if lines.is_empty() {
+                    // Nothing for the cache, but the buffers have to be swapped.
+                    lines = 0..1;
+                }
+            }
             if let Some(picture) = preview {
                 let covered = display.paint(picture);
                 lines = if lines.is_empty() {
@@ -194,8 +245,14 @@ impl Screen {
                 display.show(lines);
             }
         });
+        if let Some(before) = priority {
+            unsafe { vTaskPrioritySet(core::ptr::null_mut(), before) };
+        }
         if drawn {
             self.count(drawing);
+            if core::mem::take(&mut self.shared_is_new) {
+                VIDEO_PICTURES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if self.window.has_active_animations() {
             return Duration::from_millis(1);
