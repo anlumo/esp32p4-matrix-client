@@ -124,10 +124,25 @@ impl<T> Receiver<T> {
     pub fn try_iter(&self) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(|| self.try_recv().ok())
     }
+}
 
-    /// Until all senders are gone.
-    pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
-        std::iter::from_fn(|| self.recv().ok())
+/// Until all senders are gone.
+pub struct IntoIter<T>(Receiver<T>);
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.recv().ok()
+    }
+}
+
+impl<T> IntoIterator for Receiver<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter(self)
     }
 }
 
@@ -159,7 +174,7 @@ mod tests {
             .collect();
         drop(to);
         let mut next = [0; 4];
-        for (sender, i) in from.iter() {
+        for (sender, i) in from {
             assert_eq!(next[sender], i);
             next[sender] += 1;
         }

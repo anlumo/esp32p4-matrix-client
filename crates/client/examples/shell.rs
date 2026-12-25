@@ -7,6 +7,8 @@
 //!
 //! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
 //! retry <n>, show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
+//! They run one after the other, but the text of a `send` is stored at once, as in the
+//! app. Then the shell prints "accepted <text>".
 //!
 //! Calls: call <n> [ring|message], media <folder>, who <n>, token, decline, hangup.
 //! Media keys are printed as a hash. `media` sends a tone and the video `send.h264` of
@@ -17,10 +19,11 @@ mod calls;
 use std::io::BufRead;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use p4m_client::api::Result;
-use p4m_client::client::Client;
+use p4m_client::client::{Client, RoomInfo};
 use p4m_client::pc::{FileFlash, http};
 use p4m_client::room::SendState;
 use p4m_client::trust::Verification;
@@ -68,16 +71,43 @@ fn main() {
     let calls = Arc::new(calls::Calls::new(client.clone()));
     let (syncing, following) = (client.clone(), calls.clone());
     std::thread::spawn(move || follow(&syncing, &following));
-    for line in std::io::stdin().lock().lines() {
-        let line = line.unwrap();
+    let (commands, inbox) = channel();
+    let writing = client.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            let transaction = accept(&writing, &line);
+            if commands.send((line, transaction)).is_err() {
+                return;
+            }
+        }
+    });
+    for (line, transaction) in inbox {
         let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
-        if let Err(e) = run(&client, &calls, command, rest) {
+        if let Err(e) = run(&client, &calls, command, rest, transaction) {
             println!("error: {e}");
         }
         if command == "logout" {
             return;
         }
     }
+}
+
+/// Store the text of a `send`. Returns its transaction.
+fn accept(client: &Client, line: &str) -> Option<String> {
+    let (number, text) = line.strip_prefix("send ")?.split_once(' ')?;
+    let room = find(&client.rooms(), number)?.id.clone();
+    let transaction = client.prepare_text(&room, text)?;
+    match client.keep_text(&room, &transaction, text) {
+        Ok(()) => println!("accepted {text}"),
+        Err(e) => println!("not stored: {e}"),
+    }
+    Some(transaction)
+}
+
+fn find<'a>(rooms: &'a [RoomInfo], number: &str) -> Option<&'a RoomInfo> {
+    let by_number = number.parse().ok().and_then(|n: usize| rooms.get(n));
+    by_number.or_else(|| rooms.iter().find(|r| r.id == number))
 }
 
 fn follow(client: &Client, calls: &calls::Calls) {
@@ -110,12 +140,16 @@ fn follow(client: &Client, calls: &calls::Calls) {
     }
 }
 
-fn run(client: &Client, calls: &calls::Calls, command: &str, rest: &str) -> Result<()> {
+fn run(
+    client: &Client,
+    calls: &calls::Calls,
+    command: &str,
+    rest: &str,
+    transaction: Option<String>,
+) -> Result<()> {
     let rooms = client.rooms();
     let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
-    let by_number = number.parse().ok().and_then(|n: usize| rooms.get(n));
-    let room = by_number.or_else(|| rooms.iter().find(|r| r.id == number));
-    match (command, room) {
+    match (command, find(&rooms, number)) {
         ("verify", _) => client.request_verification()?,
         ("accept", _) => client.accept_verification()?,
         ("same", _) => client.finish_verification(true)?,
@@ -136,7 +170,10 @@ fn run(client: &Client, calls: &calls::Calls, command: &str, rest: &str) -> Resu
         ("join", Some(room)) => client.join(&room.id)?,
         ("send", Some(room)) => {
             println!("sending {text}");
-            client.send_text(&room.id, text)?;
+            match transaction {
+                Some(transaction) => client.deliver(&room.id, &transaction, text)?,
+                None => client.send_text(&room.id, text)?,
+            }
         }
         // After a restart.
         ("retry", Some(room)) => {

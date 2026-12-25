@@ -6,4 +6,6 @@ pub mod calls;
 #[cfg(feature = "commands")]
 pub mod commands;
 pub mod matrix;
+mod picture_ui;
+pub mod pictures;
 pub mod ui;

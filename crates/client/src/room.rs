@@ -44,13 +44,45 @@ pub enum Body {
     Emote(String),
     /// From bots.
     Notice(String),
-    /// Image, file and so on: the message type and its text.
+    Image(Box<Image>),
+    /// Video, file and so on: the message type and its text.
     Attachment {
         kind: String,
         name: String,
     },
     /// The key is missing. It can still arrive.
     Undecryptable,
+}
+
+/// A picture that somebody sent. Everything in here is what they claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub name: String,
+    pub caption: Option<String>,
+    /// Width and height.
+    pub size: Option<(u32, u32)>,
+    pub file: File,
+    /// A smaller one that the sender made, mostly in encrypted rooms.
+    pub thumbnail: Option<File>,
+}
+
+/// A file on the homeservers.
+#[derive(Clone, PartialEq)]
+pub struct File {
+    /// `mxc://server/id`
+    pub url: String,
+    /// What is needed to decrypt it (`EncryptedFile`).
+    pub secret: Option<Value>,
+    /// In bytes.
+    pub size: Option<u64>,
+}
+
+impl std::fmt::Debug for File {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the key.
+        let encrypted = self.secret.is_some();
+        write!(f, "File({}, encrypted: {encrypted})", self.url)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +422,15 @@ impl Room {
         message.state = SendState::Sending;
         Some(text.clone())
     }
+
+    /// The user does not want a failed message any more. False if there is none.
+    pub fn drop_unsent(&mut self, transaction: &str) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|m| {
+            m.state != SendState::Failed || m.transaction.as_deref() != Some(transaction)
+        });
+        self.messages.len() < before
+    }
 }
 
 /// The message that an event replaces, and the new content.
@@ -409,10 +450,49 @@ fn read_body(content: &Value) -> Option<Body> {
         "m.text" => Body::Text(without_quote(content, text)),
         "m.emote" => Body::Emote(text),
         "m.notice" => Body::Notice(text),
-        _ => Body::Attachment {
-            kind: kind.into(),
-            name: text,
+        _ => match read_image(content, &text).filter(|_| kind == "m.image") {
+            Some(image) => Body::Image(image.into()),
+            None => Body::Attachment {
+                kind: kind.into(),
+                name: text,
+            },
         },
+    })
+}
+
+fn read_image(content: &Value, text: &str) -> Option<Image> {
+    let info = content.get("info");
+    // Encrypted ones have an object with the key instead of the address.
+    let file = |of: Option<&Value>, plain: &str, encrypted: &str, size: Option<&Value>| {
+        let secret = of?.get(encrypted).filter(|f| f.is_object());
+        let url = secret.map_or(of?.get(plain), |f| f.get("url"))?.as_str()?;
+        Some(File {
+            url: url.into(),
+            secret: secret.cloned(),
+            size: size.and_then(Value::as_u64),
+        })
+    };
+    let number = |of: Option<&Value>, name: &str| of?.get(name)?.as_u64();
+    let side = |name| u32::try_from(number(info, name)?).ok().filter(|n| *n > 0);
+    let thumbnail_info = info.and_then(|i| i.get("thumbnail_info"));
+    let name = content.get("filename").and_then(Value::as_str);
+    Some(Image {
+        name: name.unwrap_or(text).into(),
+        // Without a file name the text is one.
+        caption: name.filter(|n| *n != text).map(|_| text.into()),
+        size: side("w").zip(side("h")),
+        file: file(
+            Some(content),
+            "url",
+            "file",
+            info.and_then(|i| i.get("size")),
+        )?,
+        thumbnail: file(
+            info,
+            "thumbnail_url",
+            "thumbnail_file",
+            thumbnail_info.and_then(|i| i.get("size")),
+        ),
     })
 }
 
@@ -436,6 +516,63 @@ mod tests {
 
     fn event(value: Value) -> Event {
         serde_json::from_value(value).unwrap()
+    }
+
+    fn image(content: Value) -> Body {
+        let mut content = content;
+        content["msgtype"] = "m.image".into();
+        read_body(&content).unwrap()
+    }
+
+    #[test]
+    fn pictures_with_and_without_encryption() {
+        let Body::Image(plain) = image(json!({
+            "body": "cat.jpg", "url": "mxc://a/1",
+            "info": {"w": 4000, "h": 3000, "size": 12345, "thumbnail_url": "mxc://a/2"},
+        })) else {
+            panic!("no image");
+        };
+        assert_eq!((&*plain.name, &plain.caption), ("cat.jpg", &None));
+        assert_eq!(plain.size, Some((4000, 3000)));
+        assert_eq!(
+            (&*plain.file.url, plain.file.size),
+            ("mxc://a/1", Some(12345))
+        );
+        assert_eq!(plain.thumbnail.unwrap().url, "mxc://a/2");
+
+        let Body::Image(encrypted) = image(json!({
+            "body": "Our cat", "filename": "cat.jpg",
+            "file": {"url": "mxc://a/3", "key": {"k": "SECRET"}},
+        })) else {
+            panic!("no image");
+        };
+        assert_eq!(encrypted.caption.as_deref(), Some("Our cat"));
+        assert!(encrypted.file.secret.is_some() && encrypted.thumbnail.is_none());
+        assert!(!format!("{encrypted:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn nonsense_in_pictures_does_not_matter() {
+        // Nothing to load: only its name.
+        assert!(matches!(
+            image(json!({"body": "x"})),
+            Body::Attachment { .. }
+        ));
+        assert!(matches!(
+            image(json!({"body": "x", "file": {}})),
+            Body::Attachment { .. }
+        ));
+        for info in [
+            json!([]),
+            json!({"w": -1, "h": 1e300}),
+            json!({"w": 0, "h": 9, "size": "x"}),
+        ] {
+            let Body::Image(image) = image(json!({"body": "x", "url": "mxc://a/1", "info": info}))
+            else {
+                panic!("no image");
+            };
+            assert_eq!((image.size, image.file.size), (None, None));
+        }
     }
 
     #[test]
@@ -601,8 +738,12 @@ mod tests {
         assert_eq!(bodies(&room), ["mine"]);
         assert_eq!(room.retry("t1").as_deref(), Some("mine"));
         assert_eq!(room.messages()[0].state, SendState::Sending);
-        // It is on its way: a second tap does not send it twice.
+        // It is on its way: a second tap does not send it twice, and it stays.
         assert_eq!(room.retry("t1"), None);
+        assert!(!room.drop_unsent("t1"));
+        room.sent("t1", None);
+        assert!(room.drop_unsent("t1"));
+        assert!(room.messages().is_empty());
     }
 
     #[test]

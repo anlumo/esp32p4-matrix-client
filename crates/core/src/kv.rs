@@ -8,8 +8,11 @@
 //! written to the other one, and its header last: until then the old half counts.
 //! Sectors are erased right before they are used, because erasing a whole half
 //! would take many seconds.
+//!
+//! A part of each half is kept free for what has to work always, such as the login.
+//! Entries of the kind "if there is room" stay in memory when the rest is full.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 pub const SECTOR: usize = 4096;
@@ -21,6 +24,8 @@ const RECORD_HEADER: usize = 8;
 const DELETED: u32 = u32::MAX;
 /// Size of the records that a compaction writes.
 const COMPACT_RECORD: usize = 32 * 1024;
+/// Bytes of entries that are only in memory. More are forgotten.
+const MAX_UNSAVED: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
@@ -46,15 +51,27 @@ pub trait Flash: Send {
 
 /// Changes that belong together.
 #[derive(Debug, Default)]
-pub struct Batch(Vec<(String, Option<Vec<u8>>)>);
+pub struct Batch {
+    changes: Vec<(String, Option<Vec<u8>>)>,
+    /// Those that may stay in memory.
+    optional: BTreeSet<String>,
+}
 
 impl Batch {
     pub fn put(&mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) {
-        self.0.push((key.into(), Some(value.into())));
+        self.changes.push((key.into(), Some(value.into())));
+    }
+
+    /// For what there can be too much of. If the store is full, a new entry is only in
+    /// memory and gone after a restart; see [`Kv::unsaved`].
+    pub fn put_if_room(&mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) {
+        let key = key.into();
+        self.optional.insert(key.clone());
+        self.put(key, value);
     }
 
     pub fn delete(&mut self, key: impl Into<String>) {
-        self.0.push((key.into(), None));
+        self.changes.push((key.into(), None));
     }
 }
 
@@ -63,6 +80,10 @@ pub struct Kv(Mutex<Inner>);
 struct Inner {
     flash: Box<dyn Flash>,
     entries: BTreeMap<String, Vec<u8>>,
+    /// Keys of the entries that are not in the flash.
+    unsaved: BTreeSet<String>,
+    /// Bytes that the others need in the log.
+    live: usize,
     /// Which half the log is in, 0 or 1.
     half: usize,
     generation: u32,
@@ -80,6 +101,8 @@ impl Kv {
         let mut inner = Inner {
             flash,
             entries: BTreeMap::new(),
+            unsaved: BTreeSet::new(),
+            live: 0,
             half: 0,
             generation: 0,
             end: HEADER,
@@ -116,7 +139,17 @@ impl Kv {
             .collect()
     }
 
-    /// Store a batch. It is in the flash when this returns.
+    /// Look at these entries without copying them. The store is locked meanwhile.
+    pub fn visit(&self, prefix: &str, mut look: impl FnMut(&str, &[u8])) {
+        let inner = self.0.lock().unwrap();
+        let entries = inner.entries.range(prefix.to_string()..);
+        for (key, value) in entries.take_while(|(key, _)| key.starts_with(prefix)) {
+            look(key, value);
+        }
+    }
+
+    /// Store a batch. It is in the flash when this returns, except for what
+    /// [`Batch::put_if_room`] says.
     pub fn write(&self, batch: Batch) -> Result<()> {
         self.0.lock().unwrap().apply(batch)
     }
@@ -125,6 +158,8 @@ impl Kv {
     pub fn wipe(&self) -> Result<()> {
         let mut inner = self.0.lock().unwrap();
         inner.entries.clear();
+        inner.unsaved.clear();
+        inner.live = 0;
         // First an empty store that counts, and its half last: at no time a power cut
         // may bring older entries back.
         inner.compact()?;
@@ -149,6 +184,36 @@ impl Kv {
     pub fn used(&self) -> usize {
         let inner = self.0.lock().unwrap();
         inner.entries.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
+    /// How full the store is, in percent of what it can hold. Entries that are only put
+    /// "if there is room" get up to [`Self::LIMIT`].
+    pub fn percent(&self) -> usize {
+        let inner = self.0.lock().unwrap();
+        inner.live * 100 / inner.half_size()
+    }
+
+    /// The rest is for what has to work always, and so that the log does not move to
+    /// the other half all the time: that takes more than half a minute.
+    pub const LIMIT: usize = 75;
+
+    /// How many entries are only in memory.
+    pub fn unsaved(&self) -> usize {
+        self.0.lock().unwrap().unsaved.len()
+    }
+
+    /// Write entries that are only in memory to the flash, now that there is room.
+    pub fn save_rest(&self) -> Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        let keys: Vec<String> = inner.unsaved.iter().cloned().collect();
+        for keys in keys.chunks(32) {
+            let mut batch = Batch::default();
+            for key in keys {
+                batch.put_if_room(key.clone(), inner.entries[key].clone());
+            }
+            inner.apply(batch)?;
+        }
+        Ok(())
     }
 }
 
@@ -191,10 +256,7 @@ impl Inner {
                 break;
             }
             for (key, value) in decode(&content)? {
-                match value {
-                    Some(value) => self.entries.insert(key, value),
-                    None => self.entries.remove(&key),
-                };
+                self.set(key, value, false);
             }
             self.end += RECORD_HEADER + len.next_multiple_of(4);
         }
@@ -209,19 +271,44 @@ impl Inner {
 
     fn apply(&mut self, batch: Batch) -> Result<()> {
         // Many callers save what has not changed.
-        let mut changes: BTreeMap<String, Option<Vec<u8>>> = batch.0.into_iter().collect();
-        changes.retain(|key, value| self.entries.get(key) != value.as_ref());
-        if changes.is_empty() {
-            return Ok(());
+        let mut changes: BTreeMap<String, Option<Vec<u8>>> = batch.changes.into_iter().collect();
+        changes.retain(|key, value| {
+            self.entries.get(key) != value.as_ref() || self.unsaved.contains(key)
+        });
+        // What is in the flash already stays there.
+        let mut room = (self.half_size() / 100 * Kv::LIMIT).saturating_sub(self.live);
+        let mut unsaved = BTreeSet::new();
+        for (key, value) in &changes {
+            let is_new = !self.entries.contains_key(key) || self.unsaved.contains(key);
+            let may_wait = is_new && batch.optional.contains(key);
+            if let Some(value) = value.as_ref().filter(|_| may_wait) {
+                match room.checked_sub(size(key, value)) {
+                    Some(rest) => room = rest,
+                    None => _ = unsaved.insert(key.clone()),
+                }
+            }
         }
-        let content = encode(changes.iter().map(|(k, v)| (k.as_str(), v.as_deref())));
+        // To remove what the flash never had changes nothing there.
+        let to_flash = |key: &String, value: &Option<Vec<u8>>| {
+            !unsaved.contains(key) && (value.is_some() || !self.unsaved.contains(key))
+        };
+        let to_write = changes.iter().filter(|(key, value)| to_flash(key, value));
+        let content = encode(to_write.map(|(k, v)| (k.as_str(), v.as_deref())));
         let needed = RECORD_HEADER + content.len().next_multiple_of(4);
         let before: Vec<_> = changes
             .keys()
-            .map(|key| (key.clone(), self.entries.get(key).cloned()))
+            .map(|key| {
+                let value = self.entries.get(key).cloned();
+                (key.clone(), value, self.unsaved.contains(key))
+            })
             .collect();
         for (key, value) in changes {
-            set(&mut self.entries, key, value);
+            let is_unsaved = unsaved.contains(&key);
+            self.set(key, value, is_unsaved);
+        }
+        if content.is_empty() {
+            self.forget_unsaved();
+            return Ok(());
         }
         let written = if self.damaged || self.end + needed > self.half_size() {
             self.compact()
@@ -229,11 +316,42 @@ impl Inner {
             self.append(&content)
         };
         if written.is_err() {
-            for (key, value) in before {
-                set(&mut self.entries, key, value);
+            for (key, value, is_unsaved) in before {
+                self.set(key, value, is_unsaved);
             }
         }
+        self.forget_unsaved();
         written
+    }
+
+    fn set(&mut self, key: String, value: Option<Vec<u8>>, is_unsaved: bool) {
+        if !self.unsaved.remove(&key) {
+            let old = self.entries.get(&key);
+            self.live -= old.map_or(0, |old| size(&key, old));
+        }
+        match value {
+            Some(value) => {
+                if is_unsaved {
+                    self.unsaved.insert(key.clone());
+                } else {
+                    self.live += size(&key, &value);
+                }
+                self.entries.insert(key, value);
+            }
+            None => _ = self.entries.remove(&key),
+        }
+    }
+
+    /// Do not fill the memory. Which ones go is chance.
+    fn forget_unsaved(&mut self) {
+        let of = |key: &String| size(key, &self.entries[key]);
+        let mut sum: usize = self.unsaved.iter().map(of).sum();
+        while sum > MAX_UNSAVED {
+            let Some(key) = self.unsaved.pop_first() else {
+                return;
+            };
+            sum -= self.entries.remove(&key).map_or(0, |v| size(&key, &v));
+        }
     }
 
     fn append(&mut self, content: &[u8]) -> Result<()> {
@@ -298,6 +416,9 @@ impl Inner {
         let mut record: Vec<(&str, Option<&[u8]>)> = Vec::new();
         let mut size = 0;
         for (key, value) in entries {
+            if self.unsaved.contains(key) {
+                continue;
+            }
             size += key.len() + value.len();
             record.push((key, Some(value)));
             if size > COMPACT_RECORD {
@@ -312,11 +433,9 @@ impl Inner {
     }
 }
 
-fn set(entries: &mut BTreeMap<String, Vec<u8>>, key: String, value: Option<Vec<u8>>) {
-    match value {
-        Some(value) => entries.insert(key, value),
-        None => entries.remove(&key),
-    };
+/// Of an entry in the log.
+fn size(key: &str, value: &[u8]) -> usize {
+    8 + key.len() + value.len()
 }
 
 fn word(data: &[u8], at: usize) -> u32 {
@@ -377,6 +496,15 @@ impl MemoryFlash {
     /// Cut the power after this many bytes; `None` turns it on again.
     pub fn cut_power_after(&self, bytes: Option<usize>) {
         *self.budget.lock().unwrap() = bytes;
+    }
+
+    /// What a power cut at this moment leaves behind. Whoever still writes to this
+    /// flash does not change the copy.
+    pub fn copy(&self) -> Self {
+        Self {
+            data: std::sync::Arc::new(Mutex::new(self.data.lock().unwrap().clone())),
+            budget: Default::default(),
+        }
     }
 
     /// How many of `len` bytes still make it.
@@ -497,6 +625,65 @@ mod tests {
         let kv = open(&flash);
         assert_eq!(kv.get("a").unwrap(), b"important");
         assert_eq!(kv.get("b").unwrap(), b"still works");
+    }
+
+    #[test]
+    fn a_part_of_the_store_is_for_what_has_to_work() {
+        let flash = MemoryFlash::new(16 * SECTOR);
+        let kv = open(&flash);
+        let put_optional = |kv: &Kv, i: u8| {
+            let mut batch = Batch::default();
+            batch.put_if_room(format!("key{i:03}"), [i; 1000]);
+            kv.write(batch)
+        };
+        for i in 0..40 {
+            put_optional(&kv, i).unwrap();
+        }
+        let kept = 40 - kv.unsaved();
+        assert_eq!(kept, 8 * SECTOR / 100 * Kv::LIMIT / 1014);
+        assert!(kv.percent() <= Kv::LIMIT);
+        // The others still work, for longer than the rest of this half lasts, and those
+        // that are only in memory are there as well.
+        for i in 0..50 {
+            put(&kv, "login", &[i; 2000]).unwrap();
+        }
+        assert_eq!(kv.get("key039").unwrap(), [39; 1000]);
+        // One that is stored can change.
+        let mut batch = Batch::default();
+        batch.put_if_room("key000", [99; 1000]);
+        batch.put_if_room("key039", [98; 1000]);
+        kv.write(batch).unwrap();
+        assert_eq!(kv.unsaved(), 40 - kept);
+
+        let again = open(&flash.copy());
+        assert_eq!(again.scan("key").len(), kept);
+        assert_eq!(again.get("key000").unwrap(), [99; 1000]);
+        assert_eq!(again.get("login").unwrap(), [49; 2000]);
+        assert_eq!(again.percent(), kv.percent());
+
+        // With room again they are stored.
+        let mut batch = Batch::default();
+        (0..20).for_each(|i| batch.delete(format!("key{i:03}")));
+        // This one never was in the flash.
+        batch.delete("key038");
+        kv.write(batch).unwrap();
+        kv.save_rest().unwrap();
+        assert_eq!(kv.unsaved(), 0);
+        let again = open(&flash);
+        assert_eq!(again.scan("key").len(), 19);
+        assert_eq!(again.get("key039").unwrap(), [98; 1000]);
+        assert_eq!(again.percent(), kv.percent());
+    }
+
+    #[test]
+    fn entries_in_memory_have_a_limit() {
+        let kv = open(&MemoryFlash::new(16 * SECTOR));
+        for i in 0..1200 {
+            let mut batch = Batch::default();
+            batch.put_if_room(format!("key{i}"), [1; 1000]);
+            kv.write(batch).unwrap();
+        }
+        assert!(kv.unsaved() * 1014 <= MAX_UNSAVED && kv.unsaved() > 1000);
     }
 
     #[test]

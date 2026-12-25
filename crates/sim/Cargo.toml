@@ -15,4 +15,5 @@ p4m-ui = { path = "../ui" }
 png = "0.18"
 
 [dev-dependencies]
+http = "1"
 ruma = { version = "0.18.0", features = ["client-api-c"] }

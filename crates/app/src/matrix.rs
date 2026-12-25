@@ -2,7 +2,8 @@
 //!
 //! One task does what the screens ask for, one at a time and in order; another one
 //! waits for news from the server. Both report with [`Update`]s, and the screens
-//! then read the rooms from the client.
+//! then read the rooms from the client. A third one stores what the user writes,
+//! which must not wait for the other two.
 
 use p4m_core::channel::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,13 +13,17 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use p4m_client::api::{CERTIFICATE, Error, Http, ServerError};
 use p4m_client::client::Client;
+use p4m_client::media::PictureError;
+use p4m_client::room::Image;
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::Kv;
+use p4m_core::picture::JpegUnit;
 use p4m_livekit::crypt::Codec;
 use p4m_livekit::run::Net;
 use ruma::{OwnedRoomId, RoomId, UserId};
 
-use crate::calls::{Calls, Camera, Hearing, Picture, Player, Speaking, View};
+use crate::calls::{self, Calls, Camera, Hearing, Player, Speaking, View};
+use crate::pictures::{Loader, Picture};
 
 /// How long the server may hold a request for news.
 const POLL: Duration = Duration::from_secs(30);
@@ -38,7 +43,10 @@ pub trait Host: Send + Sync + 'static {
     fn converse(&self, hearing: Hearing, speaking: Speaking);
     /// Switch the camera on, show its picture on the screen and give it to `send`. It is
     /// off again when the result is dropped.
-    fn camera(&self, send: Box<dyn FnMut(Picture) + Send>) -> Result<Box<dyn Camera>, String>;
+    fn camera(
+        &self,
+        send: Box<dyn FnMut(calls::Picture) + Send>,
+    ) -> Result<Box<dyn Camera>, String>;
     /// Whether [`Self::player`] can show such a video.
     fn plays(&self, codec: Codec) -> bool;
     /// Show the video of somebody else. `want_key_frame` asks for a picture that stands
@@ -49,6 +57,10 @@ pub trait Host: Send + Sync + 'static {
     fn is_late(&self) -> bool;
     /// Begin or stop to ring ([`p4m_sound::tones::Tone::Ring`]).
     fn ring(&self, on: bool);
+    /// A decoder for JPEGs that is faster than the software.
+    fn jpeg_unit(&self) -> Option<Arc<dyn JpegUnit>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +89,12 @@ pub enum Update {
     /// People that were searched for: user ID and name.
     People(Result<Vec<(String, String)>, String>),
     ChatStarted(OwnedRoomId),
+    /// The result of [`Matrix::load_picture`].
+    Picture {
+        key: String,
+        large: bool,
+        picture: Result<Picture, Arc<PictureError>>,
+    },
     /// Something about the call is different; `None` when there is none any more.
     Call(Option<View>),
     /// The login is gone, for a reason if the user did not ask for it.
@@ -106,10 +124,27 @@ enum Command {
     Recover(String),
     Search(String),
     StartChat(String),
-    /// Exchange message keys with the backup.
+    /// Exchange message keys with the backup, and delete old ones if they fill the store.
     ExchangeKeys,
     Decline(p4m_rtc::ring::Call),
     Logout,
+}
+
+/// What happens in the store for the user's own texts.
+enum Outbox {
+    /// Just written: store it, then send it.
+    Keep {
+        client: Arc<Client>,
+        room: OwnedRoomId,
+        transaction: String,
+        text: String,
+    },
+    /// Failed, and the user does not want it any more.
+    Drop {
+        client: Arc<Client>,
+        room: OwnedRoomId,
+        transaction: String,
+    },
 }
 
 struct Shared {
@@ -121,11 +156,15 @@ struct Shared {
     /// Counts how often the network came up, to end a pause early.
     network: (Mutex<u32>, Condvar),
     commands: Sender<Command>,
+    outbox: Sender<Outbox>,
     /// `Command::ExchangeKeys` is on its way.
     exchanging: AtomicBool,
+    /// The user knows that new message keys do not fit into the store.
+    told_full: AtomicBool,
     /// What the screens know already.
     reported: Mutex<(Option<(Trust, bool)>, Option<Verification>)>,
     calls: Arc<Calls>,
+    pictures: Arc<Loader>,
 }
 
 /// The screens' side of the Matrix tasks.
@@ -138,6 +177,7 @@ impl Matrix {
     /// Start the task. It does nothing before [`Self::network_is_up`].
     pub fn start(host: Arc<dyn Host>, kv: Arc<Kv>, device_name: String) -> Self {
         let (commands, inbox) = channel();
+        let (outbox, texts) = channel();
         let shared = Arc::new(Shared {
             host: host.clone(),
             kv,
@@ -145,9 +185,12 @@ impl Matrix {
             client: Default::default(),
             network: Default::default(),
             commands,
+            outbox,
             exchanging: Default::default(),
+            told_full: Default::default(),
             reported: Default::default(),
             calls: Calls::new(host.clone()),
+            pictures: Loader::new(host.clone()),
         });
         let worker = Worker {
             shared: shared.clone(),
@@ -155,6 +198,8 @@ impl Matrix {
             failures: 0,
         };
         host.spawn("matrix", Box::new(move || worker.run(inbox)));
+        let to = shared.clone();
+        host.spawn("outbox", Box::new(move || keep_texts(&to, texts)));
         Self { shared }
     }
 
@@ -187,11 +232,28 @@ impl Matrix {
         });
     }
 
-    /// Put the text on the screen at once and send it in the background.
+    /// Put the text on the screen at once, store it and send it when its turn comes.
     pub fn send_text(&self, room: &OwnedRoomId, text: String) {
-        let transaction = self.client().and_then(|c| c.prepare_text(room, &text));
-        if let Some(transaction) = transaction {
-            self.deliver(room, transaction, text);
+        let Some(client) = self.client() else { return };
+        if let Some(transaction) = client.prepare_text(room, &text) {
+            let _ = self.shared.outbox.send(Outbox::Keep {
+                client,
+                room: room.clone(),
+                transaction,
+                text,
+            });
+        }
+    }
+
+    /// Take a message that failed off the screen and out of the store.
+    pub fn drop_unsent(&self, room: &OwnedRoomId, transaction: &str) {
+        let Some(client) = self.client() else { return };
+        if client.drop_unsent(room, transaction) {
+            let _ = self.shared.outbox.send(Outbox::Drop {
+                client,
+                room: room.clone(),
+                transaction: transaction.into(),
+            });
         }
     }
 
@@ -207,6 +269,19 @@ impl Matrix {
             transaction,
             text,
         });
+    }
+
+    /// Load and decode a picture in a task of its own, the latest one first. The key
+    /// comes back with [`Update::Picture`].
+    pub fn load_picture(&self, key: String, image: Image, large: bool) {
+        if let Some(client) = self.client() {
+            self.shared.pictures.load(client, key, image, large);
+        }
+    }
+
+    /// Nobody looks at the pictures any more that wait to be loaded.
+    pub fn forget_pictures(&self) {
+        self.shared.pictures.clear();
     }
 
     pub fn load_older(&self, room: &OwnedRoomId) {
@@ -323,6 +398,7 @@ impl Shared {
         let client = Arc::new(client);
         *self.client.lock().unwrap() = Some(client.clone());
         *self.reported.lock().unwrap() = Default::default();
+        self.told_full.store(false, Ordering::Relaxed);
         self.host.report(Update::LoggedIn);
         let shared = self.clone();
         self.host
@@ -373,7 +449,7 @@ impl Shared {
     }
 
     fn exchange_keys(&self, client: &Client) {
-        if (client.misses_keys() || client.has_new_keys())
+        if (client.misses_keys() || client.has_new_keys() || client.needs_room())
             && !self.exchanging.swap(true, Ordering::Relaxed)
         {
             let _ = self.commands.send(Command::ExchangeKeys);
@@ -386,6 +462,35 @@ impl Shared {
         let count = count.lock().unwrap();
         let before = *count;
         let _ = wake.wait_timeout_while(count, time, |now| *now == before);
+    }
+}
+
+/// Store the texts as they come, then have them sent. Not in the task that draws: when
+/// the store moves to its other half, writing takes many seconds.
+fn keep_texts(shared: &Shared, texts: Receiver<Outbox>) {
+    for change in texts {
+        match change {
+            Outbox::Keep {
+                client,
+                room,
+                transaction,
+                text,
+            } => {
+                if let Err(e) = client.keep_text(&room, &transaction, &text) {
+                    warn!("keeping an unsent message: {e}");
+                }
+                let _ = shared.commands.send(Command::Deliver {
+                    room,
+                    transaction,
+                    text,
+                });
+            }
+            Outbox::Drop {
+                client,
+                room,
+                transaction,
+            } => client.forget_text(&room, &transaction),
+        }
     }
 }
 
@@ -604,6 +709,17 @@ impl Worker {
                     // Whatever is left has to wait for the other commands.
                     Ok(()) => self.shared.exchange_keys(&client),
                     Err(e) => warn!("backup of the message keys: {e}"),
+                }
+                if client.needs_room()
+                    && let Err(e) = client.make_room()
+                {
+                    warn!("making room for message keys: {e}");
+                }
+                if client.unsaved_keys() > 0 && !self.shared.told_full.swap(true, Ordering::Relaxed)
+                {
+                    warn!("{} message keys are not stored", client.unsaved_keys());
+                    let text = "Speicher voll. Mit einer Sicherung der Schlüssel wird Platz frei.";
+                    host.report(Update::Failed(text.into()));
                 }
                 (Ok(()), "")
             }

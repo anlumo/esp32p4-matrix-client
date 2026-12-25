@@ -6,3 +6,5 @@ description = "Logic of the Matrix client that needs no hardware"
 
 [dependencies]
 crc32fast = { version = "1", default-features = false }
+image-webp = "0.2.5"
+png = "0.18"

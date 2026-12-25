@@ -415,7 +415,7 @@ impl Audio {
         let (to_talk, voices) = channel::<[i16; VOICE_STEP]>();
         let _ = to_loudspeaker.send([0; STEP]);
         let work = move || {
-            for voice in voices.iter() {
+            for voice in voices {
                 let mut sound = [0; STEP];
                 if !listen(&mut sound) || to_loudspeaker.send(sound).is_err() {
                     break;

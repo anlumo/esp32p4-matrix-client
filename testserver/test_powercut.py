@@ -18,8 +18,9 @@ from element import new_account, playwright
 from restart import SEND, Display, Friend, flash_log
 from test_verification import make_recovery_key
 
-# Smaller than on the board, so that the store moves to its other half now and then.
-FLASH = 256 << 10
+# Smaller than on the board, so that the store moves to its other half now and then. A
+# half has to hold the keys of all rounds, about 1.4 KB per round.
+FLASH = 512 << 10
 CREATE = """
 async user => (await mxMatrixClientPeg.get().createRoom({
   preset: 'private_chat', invite: [user],
@@ -125,11 +126,15 @@ class Test:
         element.run("() => window.p4mSending")
         element.run(SEND, [room, later])
         self.expect(theirs + later)
+        # The client says so as soon as a text is in its store. After a cut in between
+        # the text is there as well.
         log = display.log.read_text()
-        taken = re.findall(r"^sending (d\S+)$", log, re.M)
-        taken = [text for text in taken if text in ours]
-        done = len(taken) if log.rstrip().endswith("ok send") else len(taken) - 1
-        kept = [t for t in taken if any(t.encode() in v for v in entries.values())]
+        accepted = re.findall(r"^accepted (d\S+)$", log, re.M)
+        accepted = [text for text in accepted if text in ours]
+        kept = [t for t in ours if any(t.encode() in v for v in entries.values())]
+        taken = [t for t in ours if t in accepted or t in kept]
+        self.count["accepted"] += len(accepted)
+        self.count["cut before the client read them"] += len(ours) - len(taken)
 
         display.on()
         display.logged_in()
@@ -140,17 +145,13 @@ class Test:
             self.count["sent again"] += len(unsent)
             answer, _ = display.ask(f"retry {room}")
             assert answer == "ok retry", answer
-        # A cut may hit the last message before it is stored. No other one, and none
-        # that is stored, may be missing.
         element.page.wait_for_timeout(300)
         there = [m["body"] for m in element.timeline(room)]
-        lost = [t for i, t in enumerate(taken) if t not in there and t not in unsent]
-        if lost:
-            late = [t for t in lost if element_gets(element, room, t)]
-            lost = [t for t in lost if t not in late]
-        assert not [t for t in lost if t in kept or t in taken[:done]], (lost, kept, taken)
-        self.count["cut before it was stored"] += len(lost)
-        self.expect([t for t in taken if t not in lost])
+        lost = [t for t in taken if t not in there and t not in unsent]
+        lost = [t for t in lost if not element_gets(element, room, t)]
+        self.count["lost"] += len(lost)
+        assert not lost, (lost, accepted, kept)
+        self.expect(taken)
 
         recent = self.recent[0] + self.recent[1]
         display.reads(room, recent)
@@ -159,9 +160,10 @@ class Test:
             assert not message["broken"], message
         self.no_doubles()
         assert element.device_keys(display) == self.keys, "other device keys"
-        return (f"{kind}, {len(taken)} of {len(ours)} taken, {len(theirs)}+{len(later)} from "
-                f"Element, cut after {delay:.2f} s{f' at write {pages}' if in_write else ''}"
-                f"{', torn record' if unfinished else ''}, again {unsent}, lost {lost}")
+        return (f"{kind}, {len(accepted)} of {len(ours)} accepted, {len(theirs)}+{len(later)} "
+                f"from Element, cut after {delay:.2f} s"
+                f"{f' at write {pages}' if in_write else ''}"
+                f"{', torn record' if unfinished else ''}, again {unsent}")
 
     def no_doubles(self):
         there = self.element.timeline(self.room)
