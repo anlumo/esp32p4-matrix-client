@@ -379,6 +379,15 @@ impl MemoryFlash {
         *self.budget.lock().unwrap() = bytes;
     }
 
+    /// What a power cut at this moment leaves behind. Whoever still writes to this
+    /// flash does not change the copy.
+    pub fn copy(&self) -> Self {
+        Self {
+            data: std::sync::Arc::new(Mutex::new(self.data.lock().unwrap().clone())),
+            budget: Default::default(),
+        }
+    }
+
     /// How many of `len` bytes still make it.
     fn spend(&self, len: usize) -> usize {
         match &mut *self.budget.lock().unwrap() {

@@ -95,6 +95,13 @@ impl Ui {
             to.show_room();
         });
         let to = ui.clone();
+        chat.on_remove(move |transaction| {
+            if let Some(room) = &*to.open.borrow() {
+                to.matrix.drop_unsent(room, &transaction);
+            }
+            to.show_room();
+        });
+        let to = ui.clone();
         chat.on_older(move || to.load_older());
         let to = ui.clone();
         chat.on_join(move || {
@@ -544,7 +551,9 @@ fn message_rows(client: &Client, room: &Room, now: u64) -> Vec<MessageRow> {
             text: body_text(&message.body, sender).into(),
             note: match message.state {
                 SendState::Sending => "wird gesendet…".into(),
-                SendState::Failed => "nicht gesendet – antippen für neuen Versuch".into(),
+                SendState::Failed => {
+                    format!("nicht gesendet · {}", clock::time_text(message.time)).into()
+                }
                 SendState::Sent if message.edited => {
                     format!("bearbeitet · {}", clock::time_text(message.time)).into()
                 }

@@ -59,6 +59,7 @@ export global Chat {
     callback open(room: string);
     callback send(text: string);
     callback retry(transaction: string);
+    callback remove(transaction: string);
     callback older();
     callback join();
     callback leave();
@@ -193,7 +194,8 @@ component Bubble inherits VerticalLayout {
         alignment: entry.own ? end : start;
         Rectangle {
             width: min(root.widest,
-                max(body.preferred-width, note.preferred-width, name.preferred-width) + 28px);
+                max(body.preferred-width, note.preferred-width, name.preferred-width,
+                    entry.failed ? 330px : 0px) + 28px);
             border-radius: 12px;
             background: entry.own ? Theme.own-bubble : Theme.raised;
             VerticalLayout {
@@ -220,9 +222,25 @@ component Bubble inherits VerticalLayout {
                     color: entry.failed ? Theme.warning : Theme.muted;
                     horizontal-alignment: right;
                 }
-            }
-            if entry.failed: TouchArea {
-                clicked => { Chat.retry(entry.transaction); }
+                if entry.failed: HorizontalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 16px;
+                    // In the same place in every bubble.
+                    alignment: end;
+                    Button {
+                        width: 180px;
+                        text: "Erneut senden";
+                        font-size: Theme.small;
+                        clicked => { Chat.retry(entry.transaction); }
+                    }
+                    Button {
+                        width: 134px;
+                        text: "Löschen";
+                        font-size: Theme.small;
+                        clicked => { Chat.remove(entry.transaction); }
+                    }
+                }
             }
         }
     }
