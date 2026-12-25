@@ -4,8 +4,7 @@
 //!   cargo test -p p4m-client --features pc --test synapse -- --ignored
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use p4m_client::api::{Error, Http};
@@ -254,21 +253,46 @@ fn restarts_do_not_pile_up_keys_on_the_server() {
     udo.logout().unwrap();
 }
 
-/// A server that has enough of our keys.
-struct FullOfKeys(Arc<dyn Http>, AtomicBool);
+/// A network with trouble in requests whose path contains a text: the server gets
+/// them, but its answer is lost or another one.
+struct Trouble {
+    http: Arc<dyn Http>,
+    path: Mutex<Option<&'static str>>,
+    answer: Option<&'static str>,
+}
 
-impl Http for FullOfKeys {
+impl Trouble {
+    fn new(answer: Option<&'static str>) -> Arc<Self> {
+        let path = Mutex::new(None);
+        Arc::new(Self {
+            http: http(),
+            path,
+            answer,
+        })
+    }
+
+    fn with(&self, path: Option<&'static str>) {
+        *self.path.lock().unwrap() = path;
+    }
+}
+
+impl Http for Trouble {
     fn send(
         &self,
         request: http::Request<Vec<u8>>,
         timeout: Duration,
     ) -> Result<http::Response<Vec<u8>>, String> {
-        if self.1.load(Ordering::Relaxed) && request.uri().path().ends_with("/keys/upload") {
-            let answer = br#"{"errcode": "M_TOO_LARGE", "error": "over the limit"}"#;
-            let answer = http::Response::builder().status(400).body(answer.to_vec());
-            return Ok(answer.unwrap());
+        let trouble = *self.path.lock().unwrap();
+        let hit = trouble.is_some_and(|path| request.uri().path().contains(path));
+        let answer = self.http.send(request, timeout);
+        match self.answer {
+            _ if !hit => answer,
+            None => Err("no answer".into()),
+            Some(body) => {
+                let answer = http::Response::builder().status(400).body(body.into());
+                Ok(answer.unwrap())
+            }
         }
-        self.0.send(request, timeout)
     }
 }
 
@@ -277,9 +301,10 @@ impl Http for FullOfKeys {
 fn messages_go_out_although_the_server_refuses_more_keys() {
     use ruma::api::client::keys::claim_keys;
     let user = new_account("olaf");
-    let server_side = Arc::new(FullOfKeys(http(), AtomicBool::new(false)));
+    let full = r#"{"errcode": "M_TOO_LARGE", "error": "over the limit"}"#;
+    let network = Trouble::new(Some(full));
     let kv = store(&MemoryFlash::new(8 << 20));
-    let olaf = Client::login(server_side.clone(), kv, &server(), &user, &user, "p4m test");
+    let olaf = Client::login(network.clone(), kv, &server(), &user, &user, "p4m test");
     let olaf = olaf.unwrap();
     olaf.sync(NO_WAIT).unwrap();
     let (anna, _) = login("anna");
@@ -290,7 +315,7 @@ fn messages_go_out_although_the_server_refuses_more_keys() {
         let keys = [(olaf.user().to_owned(), [key].into())].into();
         anna.api().call(claim_keys::v3::Request::new(keys)).unwrap();
     }
-    server_side.1.store(true, Ordering::Relaxed);
+    network.with(Some("/keys/upload"));
     olaf.sync(NO_WAIT).unwrap();
     olaf.send_text(&id, "trotzdem").unwrap();
     sync_until_texts(&anna, &id, &["trotzdem"]);
@@ -298,30 +323,12 @@ fn messages_go_out_although_the_server_refuses_more_keys() {
     olaf.logout().unwrap();
 }
 
-/// Loses the answers to messages, as if the power went before they came.
-struct NoAnswer(Arc<dyn Http>, AtomicBool);
-
-impl Http for NoAnswer {
-    fn send(
-        &self,
-        request: http::Request<Vec<u8>>,
-        timeout: Duration,
-    ) -> Result<http::Response<Vec<u8>>, String> {
-        let message = request.uri().path().contains("/send/m.room.");
-        let answer = self.0.send(request, timeout);
-        if message && self.1.load(Ordering::Relaxed) {
-            return Err("no answer".into());
-        }
-        answer
-    }
-}
-
 #[test]
 #[ignore = "needs testserver/up.sh"]
 fn an_unsent_message_survives_a_restart_and_arrives_once() {
     let user = new_account("rosa");
     let flash = MemoryFlash::new(8 << 20);
-    let network = Arc::new(NoAnswer(http(), AtomicBool::new(false)));
+    let network = Trouble::new(None);
     let start = || {
         Client::restore(network.clone(), store(&flash))
             .unwrap()
@@ -341,7 +348,7 @@ fn an_unsent_message_survives_a_restart_and_arrives_once() {
         })
     };
 
-    network.1.store(true, Ordering::Relaxed);
+    network.with(Some("/send/m.room."));
     rosa.send_text(&id, "eins").unwrap_err();
     // The server has it, and says so in the first sync after the restart.
     drop(rosa);
@@ -358,7 +365,7 @@ fn an_unsent_message_survives_a_restart_and_arrives_once() {
         anna.send_text(&id, text).unwrap();
     }
     drop(rosa);
-    network.1.store(false, Ordering::Relaxed);
+    network.with(None);
     let rosa = start();
     rosa.sync(NO_WAIT).unwrap();
     let unsent = failed(&rosa).unwrap();
@@ -498,6 +505,82 @@ fn another_device_verifies_this_one_and_hands_the_keys_over() {
     assert_eq!(display.trust().unwrap(), Trust::Verified);
     display.close_verification().unwrap();
     assert_eq!(display.verification(), None);
+    assert!(display.fetch_missing_keys().unwrap());
+    assert_eq!(texts(&display, &id), ["aus alter Zeit"]);
+    for client in [&display, &phone, &anna] {
+        client.logout().unwrap();
+    }
+}
+
+/// Both have agreed. The phone is done and has signed the display, which does not
+/// know it yet.
+fn phone_is_done(display: &Client, phone: &Client) {
+    compare(display, phone);
+    display.finish_verification(true).unwrap();
+    phone.finish_verification(true).unwrap();
+    display.sync(NO_WAIT).unwrap();
+    sync_until(phone, "end", |c| {
+        c.verification() == Some(Verification::Done)
+    });
+    assert_ne!(display.verification(), Some(Verification::Done));
+}
+
+fn wait_for_backup(display: &Client, phone: &Client) {
+    let start = std::time::Instant::now();
+    while !display.has_backup() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no backup key");
+        phone.sync(Duration::from_millis(200)).unwrap();
+        display.sync(Duration::from_millis(200)).unwrap();
+    }
+    assert_eq!(display.trust().unwrap(), Trust::Verified);
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_restart_before_the_end_of_a_verification_means_once_more() {
+    let (user, phone, anna, _) = account_with_history("ute");
+    phone.create_recovery().unwrap();
+    let (display, flash) = login_with(&user, &user);
+    phone_is_done(&display, &phone);
+    drop(display);
+    // The phone trusts us, but we have not checked the phone. It would not get us
+    // the secrets either: we take them only from a device that we trust.
+    let display = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    display.sync(NO_WAIT).unwrap();
+    assert_eq!(display.trust().unwrap(), Trust::Unverified);
+    phone.close_verification().unwrap();
+    compare(&display, &phone);
+    display.finish_verification(true).unwrap();
+    phone.finish_verification(true).unwrap();
+    wait_for_backup(&display, &phone);
+    for client in [&display, &phone, &anna] {
+        client.logout().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_restart_at_the_end_of_a_verification_does_not_cost_the_backup() {
+    let (user, phone, anna, id) = account_with_history("eli");
+    phone.create_recovery().unwrap();
+    let flash = MemoryFlash::new(8 << 20);
+    let network = Trouble::new(None);
+    let kv = store(&flash);
+    let display = Client::login(network.clone(), kv, &server(), &user, &user, "p4m test");
+    let display = display.unwrap();
+    display.sync(NO_WAIT).unwrap();
+    see_unreadable(&display, &id);
+    phone_is_done(&display, &phone);
+    // We are done too, but do not get to ask for the secrets.
+    network.with(Some("/keys/query"));
+    sync_until(&display, "end", |c| {
+        c.verification() == Some(Verification::Done)
+    });
+    assert!(!display.has_backup());
+    drop(display);
+
+    let display = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    wait_for_backup(&display, &phone);
     assert!(display.fetch_missing_keys().unwrap());
     assert_eq!(texts(&display, &id), ["aus alter Zeit"]);
     for client in [&display, &phone, &anna] {
