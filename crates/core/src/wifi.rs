@@ -119,9 +119,10 @@ mod tests {
 
     #[test]
     fn timeouts_do_not_blame_the_password() {
-        for code in [2, 15, 200, 203, 204, REASON_TIMEOUT] {
+        for code in [15, 200, 203, 204, REASON_TIMEOUT] {
             assert_eq!(FailReason::from_code(code), FailReason::Other);
         }
+        assert_eq!(FailReason::from_code(2), FailReason::NoAnswer);
     }
 
     #[test]
