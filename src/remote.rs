@@ -4,15 +4,19 @@
 //! Commands are lines, on the serial console or on TCP port 4211:
 //! `tap X Y`, `down X Y`, `up`, and only on TCP `shot`, which answers with the
 //! 720x1280 RGB565 pixels of the glass. `get URL` tests the network.
+//!
+//! The camera, only on TCP; it is off again when the connection ends:
+//! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs)
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
 use crate::Event;
+use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
 
 pub fn start_console(events: Sender<Event>) {
     std::thread::Builder::new()
@@ -52,27 +56,66 @@ fn serve(events: &Sender<Event>) -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", 4211))?;
     warn!("REMOTE CONTROL on port 4211: this is a test build");
     for stream in listener.incoming() {
-        // By reference: lwIP cannot duplicate a socket for `try_clone`.
-        let mut stream = &stream?;
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { break };
-            if line.trim() == "shot" {
-                let (tx, rx) = channel();
-                let _ = events.send(Event::Shot(tx));
-                let Ok(pixels) = rx.recv_timeout(Duration::from_secs(5)) else {
-                    warn!("remote control: no picture");
-                    break;
-                };
-                if let Err(e) = stream.write_all(&pixels) {
+        let (stream, events) = (stream?, events.clone());
+        // Each its own task, so that the screen can be used while a video runs.
+        std::thread::Builder::new()
+            .name("remote".into())
+            .stack_size(16 * 1024)
+            .spawn(move || {
+                if let Err(e) = answer(&stream, &events) {
                     warn!("remote control: {e}");
-                    break;
                 }
-            } else {
-                command(&line, events);
-            }
+            })?;
+    }
+    Ok(())
+}
+
+fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()> {
+    // A PC that is gone must not keep the camera on.
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // By reference: lwIP cannot duplicate a socket for `try_clone`.
+    for line in BufReader::new(stream).lines() {
+        let line = line?;
+        if line.trim() == "shot" {
+            let (tx, rx) = channel();
+            let _ = events.send(Event::Shot(tx));
+            let pixels = rx.recv_timeout(Duration::from_secs(5));
+            stream.write_all(&pixels.map_err(std::io::Error::other)?)?;
+        } else if let Some(line) = line.strip_prefix("camera ") {
+            camera(line, stream)?;
+        } else {
+            command(&line, events);
         }
     }
     Ok(())
+}
+
+fn camera(line: &str, stream: &TcpStream) -> std::io::Result<()> {
+    match line.trim() {
+        "photo" => photo(stream)?,
+        _ => warn!("camera: what is {line:?}?"),
+    }
+    Ok(())
+}
+
+fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
+    let camera = Camera::start().map_err(std::io::Error::other)?;
+    let mut frame = None;
+    // Exposure and white balance need a moment.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        frame = camera.next(Duration::from_secs(1));
+    }
+    let Some(frame) = frame else {
+        return Err(std::io::Error::other("no picture"));
+    };
+    let state = camera.state();
+    info!("camera: {state}");
+    let pixels = frame.pixels()[..FRAME_BYTES].to_vec();
+    drop(frame);
+    drop(camera);
+    writeln!(stream, "{WIDTH} {HEIGHT} {state}")?;
+    stream.write_all(&pixels)
 }
 
 /// Fetch a page twice with the client's HTTP, to test certificates, redirections
