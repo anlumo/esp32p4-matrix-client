@@ -3823,6 +3823,7 @@ dependencies = [
  "log",
  "p256",
  "prost",
+ "ropus",
  "serde_json",
  "sha2",
  "str0m",
@@ -4596,6 +4597,16 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
+]
+
+[[package]]
+name = "ropus"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa776f60b349773df5eb7f167ac6b2549d6e965a925e0335bc47e95a5b2b5ffd"
+dependencies = [
+ "cc",
+ "wide",
 ]
 
 [[package]]

@@ -10,9 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::pc::Call;
 use p4m_livekit::session::{Event, Kind, Session, Side, Track};
 use p4m_livekit::signal::End;
+use ropus::{Application, Channels, DecodeMode, Decoder, Encoder};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -38,6 +40,35 @@ fn token(identity: &str, video: Value) -> String {
     mac.update(text.as_bytes());
     let signature = BASE64_URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{text}.{signature}")
+}
+
+/// Sends a tone until the call ends.
+fn play(call: &Call, pitch: f32) {
+    let call = call.clone();
+    std::thread::spawn(move || {
+        let builder = Encoder::builder(48_000, Channels::Mono, Application::Voip);
+        let mut encoder = builder.build().unwrap();
+        let start = Instant::now();
+        let mut packet = [0; 1000];
+        for i in 0..60 * 50 {
+            let sample = |n: usize| {
+                let time = (i * 960 + n) as f32 / 48_000.0;
+                (time * pitch * std::f32::consts::TAU).sin() * 0.3
+            };
+            let pcm: Vec<f32> = (0..960).map(sample).collect();
+            let length = encoder.encode_float(&pcm, &mut packet).unwrap();
+            let packet = packet[..length].to_vec();
+            let time = Duration::from_millis(20) * i as u32;
+            std::thread::sleep((start + time).saturating_duration_since(Instant::now()));
+            call.with(move |s, now| s.send_sound(&packet, time, -10, now));
+        }
+    });
+}
+
+/// The pitch of a tone, by counting how often it goes up through zero.
+fn pitch(pcm: &[f32]) -> f32 {
+    let ups = pcm.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+    ups.count() as f32 * 48_000.0 / pcm.len() as f32
 }
 
 /// A new room. The server does not make them by itself.
@@ -71,12 +102,21 @@ struct Client {
 
 impl Client {
     fn join(room: &str, name: &str, prepare: impl FnOnce(&mut Session)) -> Self {
+        Self::join_with(room, name, false, prepare)
+    }
+
+    fn join_with(
+        room: &str,
+        name: &str,
+        encrypted: bool,
+        prepare: impl FnOnce(&mut Session),
+    ) -> Self {
         let token = token(
             name,
             json!({"room": room, "roomJoin": true, "canPublish": true, "canSubscribe": true}),
         );
         let server = format!("ws://{}:17880", env("HOST_IP"));
-        let mut session = Session::new(&server, &token, false, Instant::now());
+        let mut session = Session::new(&server, &token, encrypted, Instant::now());
         prepare(&mut session);
         let (sender, events) = channel();
         let call = Call::start(session, move |_, event| {
@@ -113,6 +153,25 @@ impl Client {
 
     fn until_event(&self, event: &Event) {
         self.until(&format!("{event:?}"), |e| (e == *event).then_some(()));
+    }
+
+    /// Half a second of sound of this track, from now on.
+    fn listen(&self, id: &str) -> Vec<f32> {
+        while self.events.try_recv().is_ok() {}
+        let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
+        let mut pcm = Vec::new();
+        while pcm.len() < 24_000 {
+            let frame = self.until("sound", |e| match e {
+                Event::Frame(frame) if frame.id == id => Some(frame),
+                _ => None,
+            });
+            assert_eq!(frame.codec, Codec::Opus);
+            let mut part = [0.0; 5760];
+            let length = decoder.decode_float(&frame.data, &mut part, DecodeMode::Normal);
+            pcm.extend(&part[..length.unwrap()]);
+        }
+        // Until the decoder has settled.
+        pcm.split_off(4800)
     }
 
     fn track(&self, kind: Kind) -> Track {
@@ -190,5 +249,41 @@ fn both_connections_work_and_come_back() {
     for client in [anna, ben] {
         client.call.with(|s, _| s.leave());
         client.until_event(&Event::Ended(End::Left));
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_tone_gets_through_encrypted() {
+    let room = room("tone");
+    let ben = Client::join_with(&room, "ben", true, |s| {
+        s.publish(Kind::Audio, (0, 0));
+        s.set_own_key(0, &[1; 32]);
+    });
+    play(&ben.call, 440.0);
+    let anna = Client::join_with(&room, "anna", true, |s| s.set_key("ben", 0, &[1; 32]));
+    let track = anna.track(Kind::Audio);
+    let found = pitch(&anna.listen(&track.id));
+    assert!((430.0..450.0).contains(&found), "{found}");
+
+    // Nothing to hear without the new key, and then again.
+    ben.call.with(|s, _| s.set_own_key(1, &[2; 32]));
+    std::thread::sleep(Duration::from_millis(500));
+    while anna.events.try_recv().is_ok() {}
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(anna.events.try_recv().is_err());
+    anna.call.with(|s, _| s.set_key("ben", 1, &[2; 32]));
+    let found = pitch(&anna.listen(&track.id));
+    assert!((430.0..450.0).contains(&found), "{found}");
+
+    // It goes on after a lost websocket and after joining anew.
+    ben.call.with(|s, now| s.reconnect(true, now));
+    anna.listen(&track.id);
+    ben.call.with(|s, now| s.reconnect(false, now));
+    let track = anna.track(Kind::Audio);
+    let found = pitch(&anna.listen(&track.id));
+    assert!((430.0..450.0).contains(&found), "{found}");
+    for client in [&anna, &ben] {
+        client.call.with(|s, _| s.leave());
     }
 }

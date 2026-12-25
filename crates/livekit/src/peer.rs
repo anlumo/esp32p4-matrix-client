@@ -10,7 +10,7 @@ use serde_json::Value;
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::format::CodecConfig;
-use str0m::media::Mid;
+use str0m::media::{MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
 
@@ -22,6 +22,9 @@ const KEEP_VIDEO: usize = 200;
 /// Baseline 3.1 with and without the constraints, as all browsers know it.
 const H264_CONSTRAINED: u32 = 0x42e01f;
 const H264_BASELINE: u32 = 0x42001f;
+
+/// Below this nobody speaks.
+const QUIET: i8 = -60;
 
 /// A connection may be away for this long before we do something about it.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -173,6 +176,31 @@ impl Peer {
         if self.rtc.accepts(&input) {
             self.rtc.handle_input(input)?;
         }
+        Ok(())
+    }
+
+    /// Send a frame. There is only one codec for each kind of media.
+    pub fn write(
+        &mut self,
+        mid: Mid,
+        data: Vec<u8>,
+        time: MediaTime,
+        level: Option<i8>,
+        now: Instant,
+    ) -> Result<(), RtcError> {
+        let Some(mut writer) = self.rtc.writer(mid) else {
+            return Ok(());
+        };
+        let Some(number) = writer.payload_params().next().map(|p| p.pt()) else {
+            warn!("the server does not want our codec");
+            return Ok(());
+        };
+        if let Some(level) = level {
+            writer = writer.audio_level(level, level > QUIET);
+        }
+        writer.write(number, now, time, data)?;
+        // It becomes packets when the time is handled, even if that was done just now.
+        self.called = None;
         Ok(())
     }
 

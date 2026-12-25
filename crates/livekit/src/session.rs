@@ -4,15 +4,16 @@
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use str0m::RtcError;
 use str0m::change::SdpPendingOffer;
 use str0m::config::{CryptoProvider, DtlsCert};
-use str0m::media::{Direction, MediaKind, Mid};
+use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 
 use crate::cert::certificate;
+use crate::crypt::{Codec, Decryptor, Encryptor};
 use crate::peer::{Peer, tracks_by_mid};
 use crate::proto::{
     AddTrack, Encryption, Join, Mute, Participant, Quality, Request, Response, SessionDescription,
@@ -51,6 +52,34 @@ pub struct Track {
     pub size: (u32, u32),
 }
 
+/// A piece of what somebody sends, decrypted: a packet of sound or a picture.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// The track.
+    pub id: String,
+    pub codec: Codec,
+    pub data: Vec<u8>,
+    /// When it is to be played, on the sender's clock: 48000 (sound) or 90000 (video) are
+    /// one second. Begins anywhere.
+    pub time: u64,
+    /// Something is missing before this one.
+    pub gap: bool,
+}
+
+impl std::fmt::Debug for Frame {
+    /// Without the content, which is nobody's business.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Self {
+            id, codec, time, ..
+        } = self;
+        write!(
+            f,
+            "Frame({id}, {codec:?}, {} bytes, {time})",
+            self.data.len()
+        )
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     /// We are in the room, for the first time or again.
@@ -62,6 +91,7 @@ pub enum Event {
     Gone {
         id: String,
     },
+    Frame(Frame),
     /// It is over.
     Ended(End),
 }
@@ -97,6 +127,9 @@ struct Remote {
     encrypted: bool,
     participant: String,
     mid: Option<Mid>,
+    /// The last frame was lost or could not be decrypted.
+    gap: bool,
+    unreadable: bool,
 }
 
 /// A track of our own.
@@ -126,6 +159,10 @@ pub struct Session {
     cert: DtlsCert,
     /// Whether everybody encrypts what they send.
     encrypted: bool,
+    encryptor: Encryptor,
+    decryptor: Decryptor,
+    /// How frames end that the server has made up, for example silence.
+    injected: Vec<u8>,
     /// Ours on the server.
     sid: String,
     /// Our address for each side.
@@ -154,6 +191,9 @@ impl Session {
             crypto: Arc::new(str0m_rust_crypto::default_provider()),
             cert: certificate(),
             encrypted,
+            encryptor: Encryptor::new(),
+            decryptor: Decryptor::default(),
+            injected: Vec::new(),
             sid: String::new(),
             local: None,
             peers: None,
@@ -254,7 +294,12 @@ impl Session {
         let done = act(peer);
         let events = peer.drain(&mut self.out, now);
         match (done, events) {
-            (Ok(done), Ok(_events)) => Some(done),
+            (Ok(done), Ok(events)) => {
+                for event in events {
+                    self.media(event);
+                }
+                Some(done)
+            }
             (Err(e), _) | (_, Err(e)) => {
                 warn!("{side:?}: {e}");
                 self.peers = None;
@@ -262,6 +307,109 @@ impl Session {
                 None
             }
         }
+    }
+
+    fn media(&mut self, event: str0m::Event) {
+        let str0m::Event::MediaData(data) = event else {
+            return;
+        };
+        let codec = match data.params.spec().codec {
+            str0m::format::Codec::Opus => Codec::Opus,
+            _ => return,
+        };
+        let here = |r: &&mut Remote| r.mid == Some(data.mid);
+        let Some(remote) = self.remotes.iter_mut().find(here) else {
+            return;
+        };
+        remote.gap |= !data.contiguous;
+        if !self.injected.is_empty() && data.data.ends_with(&self.injected) {
+            return;
+        }
+        let id = &remote.track.id;
+        let content = if self.encrypted != remote.encrypted {
+            Err("not encrypted like the room".to_string())
+        } else if self.encrypted {
+            let identity = &remote.track.identity;
+            let content = self.decryptor.decrypt(identity, codec, &data.data);
+            content.map_err(|e| format!("{e:?}"))
+        } else {
+            Ok(data.data.to_vec())
+        };
+        match content {
+            Ok(content) => {
+                if std::mem::take(&mut remote.unreadable) {
+                    info!("{id} can be decrypted");
+                }
+                let frame = Frame {
+                    id: id.clone(),
+                    codec,
+                    data: content,
+                    time: data.time.numer(),
+                    gap: std::mem::take(&mut remote.gap),
+                };
+                self.event(Event::Frame(frame));
+            }
+            Err(e) => {
+                remote.gap = true;
+                // There can be 50 in a second.
+                if !std::mem::replace(&mut remote.unreadable, true) {
+                    warn!("{id} cannot be decrypted: {e}");
+                }
+            }
+        }
+    }
+
+    /// Encrypt with this from now on. Only when `p4m_rtc::keys` says so.
+    pub fn set_own_key(&mut self, index: u8, key: &[u8]) {
+        self.encryptor.set_key(index, key);
+    }
+
+    /// The key of somebody else, for each of their identities.
+    pub fn set_key(&mut self, identity: &str, index: u8, key: &[u8]) {
+        self.decryptor.set_key(identity, index, key);
+    }
+
+    /// Send an Opus packet that begins at this time, counted from any point. `level`: how
+    /// loud it is, from -127 for silence to 0, for showing who speaks. The server sees it.
+    /// Dropped as long as there is no connection or no key.
+    pub fn send_sound(&mut self, packet: &[u8], time: Duration, level: i8, now: Instant) {
+        let time = MediaTime::new(
+            time.as_micros() as u64 * 48 / 1000,
+            Frequency::FORTY_EIGHT_KHZ,
+        );
+        self.send(Codec::Opus, packet, time, Some(level), now);
+    }
+
+    fn send(
+        &mut self,
+        codec: Codec,
+        data: &[u8],
+        time: MediaTime,
+        level: Option<i8>,
+        now: Instant,
+    ) {
+        let kind = match codec {
+            Codec::Opus => Kind::Audio,
+            Codec::Vp8 | Codec::H264 => Kind::Video,
+        };
+        let local = self.locals.iter().find(|l| l.kind == kind && !l.muted);
+        let Some(mid) = local.and_then(|l| l.mid) else {
+            return;
+        };
+        if !self.is_up(Side::Send) {
+            return;
+        }
+        let data = if self.encrypted {
+            let Some(data) = self.encryptor.encrypt(codec, data) else {
+                return;
+            };
+            data
+        } else {
+            data.to_vec()
+        };
+        self.with_peer(Side::Send, now, |peer| {
+            peer.write(mid, data, time, level, now)
+        });
     }
 
     fn event(&mut self, event: Event) {
@@ -294,6 +442,7 @@ impl Session {
         let me = join.participant.unwrap_or_default();
         info!("joined LiveKit as {}", me.identity);
         self.sid = me.sid;
+        self.injected = join.injected_trailer;
         self.offer = None;
         self.offer_again = false;
         self.received = None;
@@ -528,6 +677,8 @@ impl Session {
                 encrypted,
                 participant: participant.sid.clone(),
                 mid: None,
+                gap: false,
+                unreadable: false,
             };
             self.event(Event::Track(track));
             if wants(&self.watched, &remote) {
