@@ -6,9 +6,11 @@
   remote.py <ip> drag <x0> <y0> <x1> <y1> [milliseconds]
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
-  remote.py <ip> photo <file.png>      picture of the camera
+  remote.py <ip> photo <file.png>      picture of the camera, upright
   remote.py <ip> video <file.h264> <size> <kbit/s> <preview> <x> <y> <seconds>
-                                       sizes in sixteenths of 1280x720, 0 for none
+                                       sizes in sixteenths of 720x1280, 0 for none:
+                                       4, 8, 12 or 16 for the clip (8 is 352x640),
+                                       up to 9 for the preview (4 is 180x320)
   remote.py <ip> camera <command>      `bitrate <kbit/s>` or `key`, while a video runs
 
 The camera shows a private room: do not put its pictures into the repository.
@@ -74,7 +76,7 @@ class Board:
         y[0::2], y[1::2] = data[1::3], data[2::3]
         lines = [data[i : i + row : 3] for i in range(0, len(data), row)]
         planes = bytes(y) + b"".join(lines[0::2]) + b"".join(lines[1::2])
-        ffmpeg = "ffmpeg -v error -y -f rawvideo -pix_fmt yuv420p -i - -frames:v 1".split()
+        ffmpeg = "ffmpeg -v error -y -f rawvideo -pix_fmt yuv420p -i - -frames:v 1 -vf transpose=cclock".split()
         ffmpeg[4:4] = ["-s", f"{width}x{height}"]
         subprocess.run([*ffmpeg, path], input=planes, check=True)
         print(state.strip())

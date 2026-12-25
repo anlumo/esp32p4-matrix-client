@@ -1,6 +1,6 @@
 //! The H.264 encoder in the chip: Constrained Baseline (profile 42C0), only I and P
 //! pictures, one slice per picture, Annex B. Every key frame starts with SPS and PPS. The
-//! level follows from size and rate: 3.0 for 640x360, 3.1 for 1280x720 at 30 per second.
+//! level follows from size and rate: 3.0 for 352x640, 3.1 for 720x1280 at 30 per second.
 
 use esp_idf_svc::sys::*;
 use log::error;
@@ -40,18 +40,15 @@ fn check(rc: esp_h264_err_t, what: &str) -> Result<(), EspError> {
     Err(EspError::from_infallible::<ESP_FAIL>())
 }
 
-/// The encoder works in blocks of 16 lines and cuts off what is too much.
-pub fn lines(height: usize) -> usize {
-    height.next_multiple_of(16)
-}
-
 impl Encoder {
+    /// Width and height have to be multiples of 16, the size of its blocks.
     pub fn new(
         (width, height): (usize, usize),
         fps: u32,
         bits_per_second: u32,
     ) -> Result<Self, EspError> {
-        let input_bytes = width * lines(height) * 3 / 2;
+        assert!(width.is_multiple_of(16) && height.is_multiple_of(16));
+        let input_bytes = width * height * 3 / 2;
         let mut new = Self {
             encoder: core::ptr::null_mut(),
             settings: core::ptr::null_mut(),
@@ -79,7 +76,7 @@ impl Encoder {
         Ok(new)
     }
 
-    /// A picture in the format of the camera, with all the lines that [`lines`] says.
+    /// A picture in the format of the camera.
     pub fn encode(&mut self, input: &DmaBuffer, captured: i64) -> Result<Packet, EspError> {
         assert!(input.len() >= self.input_bytes);
         let mut from: esp_h264_enc_in_frame_t = unsafe { core::mem::zeroed() };

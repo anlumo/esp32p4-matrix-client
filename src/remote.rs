@@ -6,9 +6,11 @@
 //! 720x1280 RGB565 pixels of the glass. `get URL` tests the network.
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
-//! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs)
-//! - `camera video SIZE KBITS PREVIEW X Y SECONDS`: sizes in sixteenths of 1280x720, 0 for
-//!   none; answers with records, see `Record`
+//! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs),
+//!   as the sensor sees them: on their side
+//! - `camera video SIZE KBITS PREVIEW X Y SECONDS`: sizes in sixteenths of 720x1280, 0 for
+//!   none; SIZE is 4, 8, 12 or 16, PREVIEW up to 9 (the height of the screen); answers
+//!   with records, see `Record`
 //! - `camera bitrate KBITS`, `camera key`: change that video, from another connection
 
 use std::io::{BufRead, BufReader, Write};
@@ -187,7 +189,8 @@ fn video(
     (preview, x, y): (usize, usize, usize),
     seconds: usize,
 ) -> std::io::Result<()> {
-    if VIDEO.lock().unwrap().is_some() || size > 16 || preview > 16 {
+    let possible = matches!(size, 0 | 4 | 8 | 12 | 16) && preview <= 9;
+    if VIDEO.lock().unwrap().is_some() || !possible {
         return Err(std::io::Error::other("not now or not this size"));
     }
     // A second of video. When the network is slower, packets are left out until the next

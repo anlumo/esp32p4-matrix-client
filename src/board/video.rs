@@ -12,9 +12,9 @@ use esp_idf_svc::sys::*;
 use log::{error, info, warn};
 
 use super::camera::{Camera, FPS, Frame};
-use super::h264::{self, Encoder, Packet};
+use super::h264::{Encoder, Packet};
 use super::memory::DmaBuffer;
-use super::ppa::{self, Picture, Ppa, Yuv};
+use super::ppa::{self, Picture, Ppa};
 
 /// The hardware does the work, so this only hands pictures around.
 const STACK: usize = 16 * 1024;
@@ -22,9 +22,11 @@ const STACK: usize = 16 * 1024;
 const PRIORITY: u8 = 6;
 /// The screen shows one, one waits for it, one is drawn.
 const PREVIEWS: usize = 3;
+/// When there is not enough time for everything, the preview still moves this often.
+const PREVIEW_AT_LEAST: Duration = Duration::from_millis(100);
 
 pub struct Preview {
-    /// Size in sixteenths of 1280x720.
+    /// Size in sixteenths of 720x1280.
     pub size: usize,
     /// Top left corner on the screen.
     pub position: (usize, usize),
@@ -32,7 +34,7 @@ pub struct Preview {
 }
 
 pub struct Encoding {
-    /// Size in sixteenths of 1280x720. The PPA wants an even number.
+    /// Size in sixteenths, see [`ppa::video_size`].
     pub size: usize,
     pub bits_per_second: u32,
     pub send: Box<dyn FnMut(Packet) + Send>,
@@ -113,9 +115,9 @@ struct Pipeline {
     camera: Camera,
     ppa: Ppa,
     preview: Option<(Preview, Vec<Arc<Picture>>)>,
-    encoding: Option<(Encoding, Encoder)>,
-    /// Smaller pictures for the encoder.
-    small: Option<DmaBuffer>,
+    /// The last one is the upright picture for the encoder.
+    encoding: Option<(Encoding, Encoder, DmaBuffer)>,
+    last_preview: Instant,
     stats: Stats,
 }
 
@@ -128,26 +130,19 @@ impl Pipeline {
                 Ok::<_, EspError>((preview, pictures))
             })
             .transpose()?;
-        let mut small = None;
         let encoding = encoding
             .map(|encoding| {
-                let size = ppa::size(encoding.size);
-                if encoding.size != 16 {
-                    let mut buffer = DmaBuffer::new(size.0 * h264::lines(size.1) * 3 / 2)?;
-                    // Grey, for the lines below the picture.
-                    buffer.fill(128);
-                    buffer.write_back();
-                    small = Some(buffer);
-                }
-                let encoder = Encoder::new(size, FPS, encoding.bits_per_second)?;
-                Ok::<_, EspError>((encoding, encoder))
+                let (width, height) = ppa::video_size(encoding.size);
+                let upright = DmaBuffer::new(width * height * 3 / 2)?;
+                let encoder = Encoder::new((width, height), FPS, encoding.bits_per_second)?;
+                Ok::<_, EspError>((encoding, encoder, upright))
             })
             .transpose()?;
         Ok(Self {
             ppa: Ppa::new()?,
             preview,
             encoding,
-            small,
+            last_preview: Instant::now(),
             stats: Stats::default(),
             camera: Camera::start()?,
         })
@@ -162,9 +157,12 @@ impl Pipeline {
             self.stats.pictures += 1;
             // An error is in the log already, and the next picture is a key frame then.
             let _ = self.encode(&frame, control);
-            // Encoder and PPA at the same time would not be faster: both wait for the
-            // PSRAM. When there is not enough time, the preview has to wait.
-            if self.encoding.is_none() || !self.camera.is_waiting() {
+            // Encoder and PPA at the same time are hardly faster, because both wait for the
+            // PSRAM, and every picture would be under way for twice as long.
+            if self.encoding.is_none()
+                || !self.camera.is_waiting()
+                || self.last_preview.elapsed() >= PREVIEW_AT_LEAST
+            {
                 self.draw(&frame);
             }
             drop(frame);
@@ -182,22 +180,11 @@ impl Pipeline {
         let Some((preview, pictures)) = &mut self.preview else {
             return;
         };
-        // Reading the large picture is what takes the time.
-        let from = match (&self.small, &self.encoding) {
-            (Some(pixels), Some((encoding, _))) if 16 * preview.size % encoding.size == 0 => {
-                let (width, height) = ppa::size(encoding.size);
-                Yuv {
-                    pixels,
-                    width,
-                    height,
-                }
-            }
-            _ => frame.into(),
-        };
         let start = Instant::now();
+        self.last_preview = start;
         // If the screen is busy with all of them, it gets the next one.
         let drawn = pictures.iter_mut().find_map(|picture| {
-            let result = self.ppa.draw(from, picture)?;
+            let result = self.ppa.draw(frame, picture)?;
             Some(result.map(|()| picture.clone()))
         });
         self.stats.drawing += start.elapsed();
@@ -208,7 +195,7 @@ impl Pipeline {
     }
 
     fn encode(&mut self, frame: &Frame, control: &Control) -> Result<(), EspError> {
-        let Some((encoding, encoder)) = &mut self.encoding else {
+        let Some((encoding, encoder, upright)) = &mut self.encoding else {
             return Ok(());
         };
         let bits_per_second = control.bits_per_second.swap(0, Ordering::Relaxed);
@@ -219,18 +206,11 @@ impl Pipeline {
             encoder.request_key_frame()?;
         }
         let start = Instant::now();
-        let mut shrunk = start;
-        let packet = if let Some(small) = &mut self.small {
-            let (width, height) = ppa::size(encoding.size);
-            let size = (width, h264::lines(height));
-            self.ppa.shrink(frame.into(), small, size)?;
-            shrunk = Instant::now();
-            encoder.encode(small, frame.time)?
-        } else {
-            encoder.encode(frame.pixels(), frame.time)?
-        };
-        self.stats.shrinking += shrunk - start;
-        self.stats.encoding += shrunk.elapsed();
+        self.ppa.turn(frame, upright, encoding.size)?;
+        let turned = Instant::now();
+        let packet = encoder.encode(upright, frame.time)?;
+        self.stats.turning += turned - start;
+        self.stats.encoding += turned.elapsed();
         self.stats.count(&packet);
         (encoding.send)(packet);
         Ok(())
@@ -245,7 +225,7 @@ struct Stats {
     previews: u32,
     packets: u32,
     bytes: usize,
-    shrinking: Duration,
+    turning: Duration,
     encoding: Duration,
     drawing: Duration,
     delay: i64,
@@ -275,13 +255,13 @@ impl Stats {
         let each = |time: Duration, count: u32| time.as_secs_f32() * 1000.0 / count.max(1) as f32;
         Some(format!(
             "{:.1} pictures per second, {:.1} on the screen, {:.1} encoded, {:.0} kbit/s, \
-             {:.1} ms to shrink, {:.1} to encode, {:.1} to draw, {:.1} ms from the last line \
+             {:.1} ms to turn, {:.1} to encode, {:.1} to draw, {:.1} ms from the last line \
              to the packet ({:.1} at most)",
             old.pictures as f32 / seconds,
             old.previews as f32 / seconds,
             old.packets as f32 / seconds,
             old.bytes as f32 * 8.0 / 1000.0 / seconds,
-            each(old.shrinking, old.packets),
+            each(old.turning, old.packets),
             each(old.encoding, old.packets),
             each(old.drawing, old.previews),
             old.delay as f32 / 1000.0 / old.packets.max(1) as f32,
