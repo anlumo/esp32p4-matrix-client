@@ -6,7 +6,7 @@
 //! With a file for the flash the login in it goes on, also after `kill -9`.
 //!
 //! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
-//! show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
+//! retry <n>, show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
 //!
 //! Calls: call <n> [ring|message], media <folder>, who <n>, token, decline, hangup.
 //! Media keys are printed as a hash. `media` sends a tone and the video `send.h264` of
@@ -22,6 +22,7 @@ use std::time::Duration;
 use p4m_client::api::Result;
 use p4m_client::client::Client;
 use p4m_client::pc::{FileFlash, http};
+use p4m_client::room::SendState;
 use p4m_client::trust::Verification;
 use p4m_core::kv::{Flash, Kv, MemoryFlash};
 use p4m_core::sas::PICTURES;
@@ -133,12 +134,32 @@ fn run(client: &Client, calls: &calls::Calls, command: &str, rest: &str) -> Resu
             }
         }
         ("join", Some(room)) => client.join(&room.id)?,
-        ("send", Some(room)) => client.send_text(&room.id, text)?,
+        ("send", Some(room)) => {
+            println!("sending {text}");
+            client.send_text(&room.id, text)?;
+        }
+        // After a restart.
+        ("retry", Some(room)) => {
+            let unsent: Option<Vec<_>> = client.with_room(&room.id, |room| {
+                let failed = room.messages().iter();
+                let failed = failed.filter(|m| m.state == SendState::Failed);
+                failed.filter_map(|m| m.transaction.clone()).collect()
+            });
+            for transaction in unsent.unwrap_or_default() {
+                if let Some(text) = client.retry_text(&room.id, &transaction) {
+                    client.deliver(&room.id, &transaction, &text)?;
+                }
+            }
+        }
         ("show", Some(room)) => {
             client.load_older(&room.id)?;
             client.with_room(&room.id, |room| {
                 for message in room.messages() {
-                    println!("{}: {:?}", message.sender, message.body);
+                    let state = match message.state {
+                        SendState::Sent => String::new(),
+                        state => format!(" {state:?}"),
+                    };
+                    println!("{}: {:?}{state}", message.sender, message.body);
                 }
             });
         }

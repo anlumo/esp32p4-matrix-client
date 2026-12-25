@@ -298,6 +298,91 @@ fn messages_go_out_although_the_server_refuses_more_keys() {
     olaf.logout().unwrap();
 }
 
+/// Loses the answers to messages, as if the power went before they came.
+struct NoAnswer(Arc<dyn Http>, AtomicBool);
+
+impl Http for NoAnswer {
+    fn send(
+        &self,
+        request: http::Request<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<http::Response<Vec<u8>>, String> {
+        let message = request.uri().path().contains("/send/m.room.");
+        let answer = self.0.send(request, timeout);
+        if message && self.1.load(Ordering::Relaxed) {
+            return Err("no answer".into());
+        }
+        answer
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn an_unsent_message_survives_a_restart_and_arrives_once() {
+    let user = new_account("rosa");
+    let flash = MemoryFlash::new(8 << 20);
+    let network = Arc::new(NoAnswer(http(), AtomicBool::new(false)));
+    let start = || {
+        Client::restore(network.clone(), store(&flash))
+            .unwrap()
+            .unwrap()
+    };
+    let kv = store(&flash);
+    let rosa = Client::login(network.clone(), kv, &server(), &user, &user, "p4m test");
+    let rosa = rosa.unwrap();
+    rosa.sync(NO_WAIT).unwrap();
+    let (anna, _) = login("anna");
+    let id = room(&anna, &rosa, true);
+    let failed = |c: &Client| {
+        c.with_room(&id, |room| {
+            let failed = room.messages().iter();
+            let failed = failed.filter(|m| m.state == SendState::Failed);
+            failed.filter_map(|m| m.transaction.clone()).collect()
+        })
+    };
+
+    network.1.store(true, Ordering::Relaxed);
+    rosa.send_text(&id, "eins").unwrap_err();
+    // The server has it, and says so in the first sync after the restart.
+    drop(rosa);
+    let rosa = start();
+    rosa.sync(NO_WAIT).unwrap();
+    assert_eq!(failed(&rosa), Some(Vec::<String>::new()));
+    assert_eq!(texts(&rosa, &id), ["eins"]);
+
+    // Or it does not, because there were many others since.
+    rosa.send_text(&id, "zwei").unwrap_err();
+    sync_until_texts(&anna, &id, &["eins", "zwei"]);
+    let others: Vec<String> = (0..6).map(|i| format!("andere {i}")).collect();
+    for text in &others {
+        anna.send_text(&id, text).unwrap();
+    }
+    drop(rosa);
+    network.1.store(false, Ordering::Relaxed);
+    let rosa = start();
+    rosa.sync(NO_WAIT).unwrap();
+    let unsent = failed(&rosa).unwrap();
+    assert_eq!(unsent.len(), 1);
+    let text = rosa.retry_text(&id, &unsent[0]).unwrap();
+    assert_eq!(text, "zwei");
+    rosa.deliver(&id, &unsent[0], &text).unwrap();
+    rosa.load_older(&id).unwrap();
+    let count = |c: &Client| texts(c, &id).iter().filter(|t| *t == "zwei").count();
+    assert_eq!(count(&rosa), 1);
+    sync_until(&anna, "last message", |c| {
+        texts(c, &id).contains(&others[5])
+    });
+    assert_eq!(count(&anna), 1);
+
+    // Nothing of it is left.
+    drop(rosa);
+    let rosa = start();
+    rosa.sync(NO_WAIT).unwrap();
+    assert_eq!(failed(&rosa), Some(Vec::new()));
+    anna.logout().unwrap();
+    rosa.logout().unwrap();
+}
+
 /// An account with a phone that is set up, and a room with a message in it.
 fn account_with_history(name: &str) -> (String, Client, Client, OwnedRoomId) {
     let user = new_account(name);
