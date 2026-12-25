@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use log::warn;
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Error, HandshakeError, Message, WebSocket};
 
 use crate::session::{Event, Output, Session, Side};
@@ -237,7 +238,11 @@ fn open(net: &dyn Net, url: &str, token: &str) -> Result<WebSocket<Box<dyn Strea
     let stream = net.connect(&host, port, tls, CONNECT);
     let mut stream = stream.map_err(|e| failed(&e))?;
     stream.set_patience(CONNECT).map_err(|e| failed(&e))?;
-    match tungstenite::client(request, stream) {
+    // The buffer is filled with zeros before every look at the socket.
+    let config = WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(4096);
+    match tungstenite::client::client_with_config(request, stream, Some(config)) {
         Ok((mut websocket, _)) => {
             let patience = websocket.get_mut().set_patience(PAUSE);
             patience.map_err(|e| failed(&e))?;

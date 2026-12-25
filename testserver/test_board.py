@@ -4,6 +4,7 @@ runs a test build and is logged in to the test server.
 
   test_board.py <ip> long [minutes]    a call from each side, with measurements
   test_board.py <ip> faults            what can go wrong
+  test_board.py <ip> redraw            a call while the whole screen changes all the time
 
 The board says a tone instead of what its microphones hear, except in one short part of
 the long calls. The speaker is at 20 %, only until the next restart of the board.
@@ -21,8 +22,11 @@ from remote import Board  # noqa: E402
 
 PITCH = 660
 SPEAKER = 20
+# So much of a beep is its lowest tone, a little less when the sound is stretched.
+BEEPS = 0.6
 ACCEPT, DECLINE, HANG_UP = (810, 582), (470, 582), (640, 630)
 SHRINK, BADGE = (50, 46), (180, 38)
+COMPOSER, BACKSPACE = (800, 680), (1187, 600)
 
 # Round trip in ms, and how long the browser holds our sound back.
 DELAY = """
@@ -41,6 +45,42 @@ async () => {
     }
   }
   return found;
+}
+"""
+
+
+# Times in ms from Element's beep leaving to the same beep coming back.
+ECHO = """
+async (seconds) => {
+  const context = window.p4mContext ||= new AudioContext();
+  await context.resume();
+  const ear = (track) => {
+    const node = context.createAnalyser();
+    node.fftSize = 256;
+    context.createMediaStreamSource(new MediaStream([track])).connect(node);
+    return {node, loud: true, data: new Float32Array(256), times: []};
+  };
+  let sent, back;
+  for (const connection of window.p4mConnections || []) {
+    if (connection.connectionState === 'closed') continue;
+    for (const {track} of connection.getSenders())
+      if (track?.kind === 'audio') sent ||= ear(track);
+    for (const {track} of connection.getReceivers())
+      if (track?.kind === 'audio' && track.readyState === 'live') back ||= ear(track);
+  }
+  const end = performance.now() + seconds * 1000;
+  while (performance.now() < end) {
+    for (const e of [sent, back]) {
+      e.node.getFloatTimeDomainData(e.data);
+      const loud = Math.max(...e.data) > 0.05;
+      if (loud && !e.loud && performance.now() - (e.last || 0) > 300) e.times.push(performance.now());
+      if (loud) e.last = performance.now();
+      e.loud = loud;
+    }
+    await new Promise((done) => setTimeout(done, 2));
+  }
+  return sent.times.map((t) => back.times.find((b) => b > t) - t).filter((d) => d < 900)
+    .map(Math.round);
 }
 """
 
@@ -98,6 +138,10 @@ def main():
                     start(anna, display, chat, user)
                     long_call(anna, display, minutes)
                     end(anna, display, chat)
+            elif what == "redraw":
+                board_calls(anna, display, chat, user)
+                redraw(anna, display)
+                end(anna, display, chat)
             else:
                 faults(anna, display, chat, user)
         except Exception:
@@ -144,7 +188,7 @@ def ours(anna):
 
 def beeps(display):
     level, share = display.hears()
-    return level > -50 and share > 0.8
+    return level > -50 and share > BEEPS
 
 
 def talk(anna, display, user, begin):
@@ -159,23 +203,30 @@ def long_call(anna, display, minutes):
     gaps = display.call("gaps").split(" ", 2)
     first = ours(anna)
     begin = time.time()
-    silent, count, room = 0, 0, None
+    silent, count, room, trips = 0, 0, None, None
     while time.time() - begin < minutes * 60:
         anna.page.wait_for_timeout(7_000)
         count += 1
-        # The other half of the time the call is small and the chats are scrolled.
+        # The other half of the time the call is small and somebody types.
         if count % 6 == 3:
             display.tap(SHRINK)
         elif count % 6 == 0:
             display.tap(BADGE)
         elif count % 6 > 3:
-            for _ in range(4):
-                display.board.drag(200, 600, 200, 200)
-                display.board.drag(200, 200, 200, 600)
-        if not beeps(display):
+            display.tap(COMPOSER)
+            display.board.type("hallo welt")
+            for _ in range(10):
+                display.tap(BACKSPACE)
+        heard = display.hears()
+        if not (heard[0] > -50 and heard[1] > BEEPS):
             silent += 1
+            print(f"{time.time() - begin:4.0f} s: no beep: {heard}")
         if count == 12:
             room = microphone(anna, display)
+        if count == 14:
+            display.call("loop 1")
+            trips = anna.call_frame.evaluate(ECHO, 10)
+            display.call("loop 0")
         if count % 6 == 1:
             now = display.call("gaps").split(" ", 2)
             print(f"{time.time() - begin:4.0f} s: gaps {int(now[0]) - int(gaps[0])} out"
@@ -188,8 +239,26 @@ def long_call(anna, display, minutes):
     made_up = (last["concealed"] - first["concealed"]) / (last["samples"] - first["samples"])
     print(f"{time.time() - begin:.0f} s: Element got {last['packets'] - first['packets']} packets,"
           f" energy +{last['energy'] - first['energy']:.2f}, {made_up:.2%} made up;"
-          f" no beep on the board in {silent} of {count} looks; microphone {room}", flush=True)
+          f" no beep on the board in {silent} of {count} looks; microphone {room};"
+          f" there and back in ms: {trips}", flush=True)
     assert display.phase().startswith("Talking")
+
+
+def redraw(anna, display):
+    """The largest changes of the screen, 1.5 per second."""
+    before = display.call("gaps").split()
+    for i in range(120):
+        display.tap(SHRINK if i % 2 == 0 else BADGE)
+        if i % 8 == 0:
+            display.tap(COMPOSER)
+            display.board.type("hallo")
+            for _ in range(5):
+                display.tap(BACKSPACE)
+        anna.page.wait_for_timeout(500)
+    after = display.call("gaps").split()
+    print(f"120 whole screens: gaps {int(after[0]) - int(before[0])} out"
+          f" {int(after[1]) - int(before[1])} in", flush=True)
+    print(display.call("sound"), flush=True)
 
 
 def microphone(anna, display):

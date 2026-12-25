@@ -477,6 +477,16 @@ impl Worker {
                 user,
                 password,
             } => return self.login(&server, &user, &password),
+            // The server has not answered since the start, and maybe never will again.
+            Command::Logout if self.shared.client().is_none() => {
+                self.retry = None;
+                if let Err(e) = self.shared.kv.wipe() {
+                    warn!("erasing the login: {e}");
+                    let text = "Die Schlüssel wurden nicht gelöscht";
+                    host.report(Update::Failed(text.into()));
+                }
+                return host.report(Update::LoggedOut(None));
+            }
             _ => self.shared.client(),
         };
         let Some(client) = client else { return };

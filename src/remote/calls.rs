@@ -2,10 +2,12 @@
 //! the commands are those of `p4m_app::commands`. In addition:
 //!
 //! - `tone HZ`: say this tone instead of what the microphone hears; 0 is the microphone
+//! - `loop 1`: say what the loudspeaker gets, to measure the delay; `loop 0`
 //! - `volume PERCENT`: of the loudspeaker until the next start; the user's stays stored
 //! - `offline SECONDS`: leave the WiFi for so long
 //! - `hear`: how loud the loudest 10 ms of the last 2 seconds are that the loudspeaker
 //!   got, how much of that is a tone of 400 Hz, and what the microphone hears in dB
+//! - `crypto BYTES`: how long the encryption of packets of this size takes
 //! - `gaps`: buffers of 5 ms that came too late so far, for the loudspeaker and from the
 //!   microphones; the free memory
 //! - `load`: how busy the tasks were since the last time. It holds up everything for a
@@ -32,16 +34,24 @@ static METER: Mutex<Option<Meter>> = Mutex::new(None);
 static TONE: AtomicU32 = AtomicU32::new(0);
 /// Where the tone is.
 static SAMPLE: AtomicU32 = AtomicU32::new(0);
+/// What was played last, at the rate of our voice, while that is on.
+static LOOP: Mutex<Option<[i16; VOICE_STEP]>> = Mutex::new(None);
 /// Of the microphone, in -dB.
 static QUIET: AtomicU32 = AtomicU32::new(120);
 
 pub fn heard(play: &[i16; STEP]) {
     let mut meter = METER.lock().unwrap();
     meter.get_or_insert_with(|| Meter::new(BEEP)).step(play);
+    if let Some(last) = &mut *LOOP.lock().unwrap() {
+        *last = std::array::from_fn(|i| play[i * STEP / VOICE_STEP]);
+    }
 }
 
 pub fn voice(voice: &[i16; VOICE_STEP]) -> [i16; VOICE_STEP] {
     QUIET.store(-level(voice) as u32, Ordering::Relaxed);
+    if let Some(last) = *LOOP.lock().unwrap() {
+        return last;
+    }
     let pitch = TONE.load(Ordering::Relaxed);
     if pitch == 0 {
         return *voice;
@@ -59,6 +69,10 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
     let answer = match what {
         "tone" => {
             TONE.store(rest.parse().unwrap_or(0), Ordering::Relaxed);
+            "ok\n".into()
+        }
+        "loop" => {
+            *LOOP.lock().unwrap() = (rest == "1").then_some([0; VOICE_STEP]);
             "ok\n".into()
         }
         "volume" => {
@@ -80,6 +94,7 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
             let quiet = QUIET.load(Ordering::Relaxed);
             format!("{level:.1} {share:.2} -{quiet}\n")
         }
+        "crypto" => p4m_livekit::bench::encryption(rest.parse().unwrap_or(80)) + "\n",
         "gaps" => {
             let (out, missed) = audio::gaps();
             format!("{out} {missed} {}\n", super::memory())

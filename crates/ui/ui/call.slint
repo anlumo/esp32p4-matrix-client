@@ -82,19 +82,19 @@ component Person inherits Rectangle {
         width: 160px;
         initials: Call.initials;
         disc: Call.disc;
-        font-size: Theme.huge;
+        font-size: Theme.large;
     }
     Text {
         y: 188px;
         width: parent.width;
         text: Call.name;
-        font-size: Theme.huge;
+        font-size: Theme.large;
         color: Theme.text;
         horizontal-alignment: center;
         overflow: elide;
     }
     Text {
-        y: 254px;
+        y: 240px;
         width: parent.width;
         text: Call.step == CallStep.talking ? Call.duration : Call.state;
         font-size: Theme.title;
@@ -103,7 +103,7 @@ component Person inherits Rectangle {
         overflow: elide;
     }
     Text {
-        y: 296px;
+        y: 282px;
         width: parent.width;
         text: Call.others;
         font-size: Theme.body;

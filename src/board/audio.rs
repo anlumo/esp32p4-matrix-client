@@ -21,18 +21,19 @@ pub use p4m_sound::RATE;
 const SPEAKER_ADDRESS: u16 = 0x18;
 const MICROPHONES_ADDRESS: u16 = 0x40;
 const AMPLIFIER: gpio_num_t = gpio_num_t_GPIO_NUM_53;
-/// What waits in the DMA buffers: 6 of 5 ms.
-const BUFFERS: u32 = 6;
+/// What fits into the DMA buffers: 8 of 5 ms.
+const BUFFERS: u32 = 8;
 const BUFFER_FRAMES: u32 = RATE / 200;
 const TIMEOUT_MS: u32 = 1000;
-/// Of these, a call keeps so much filled for the loudspeaker.
-const AHEAD: usize = 2 * STEP;
+/// Of these, a call keeps so much filled for the loudspeaker. With 2 steps there was a gap
+/// every few minutes while the whole screen changed.
+const AHEAD: usize = 3 * STEP;
 /// Opus and the echo canceller put a lot there when they are set up. It is in the PSRAM,
 /// where they were as fast as with stack and data in the internal memory.
 const CALL_STACK: usize = 256 * 1024;
 /// Milliseconds from [`Audio::converse`] through the loudspeaker to the microphones and
-/// back, for the echo canceller. Measured: 23 to 29.
-pub const ECHO_DELAY: i32 = 20;
+/// back, for the echo canceller. Measured: 34 to 37.
+pub const ECHO_DELAY: i32 = 30;
 
 struct Chip(I2cDevice);
 

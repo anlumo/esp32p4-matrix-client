@@ -7,6 +7,8 @@ description = "Sound and picture of a call through a LiveKit server"
 [features]
 # Sockets and threads for the shell and the tests.
 pc = []
+# Measurements on the board.
+bench = []
 
 [[test]]
 name = "livekit"

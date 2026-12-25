@@ -81,8 +81,8 @@ impl Net for EspNet {
 
     fn spawn(&self, kind: Kind, work: Box<dyn FnOnce() + Send>) {
         let (name, stack, priority) = match kind {
-            // Certificates and the handshake of DTLS need the most.
-            Kind::Session => ("session", 192 * 1024, MEDIA),
+            // The handshake of DTLS needs the most, 160 KB.
+            Kind::Session => ("session", 256 * 1024, MEDIA),
             Kind::Websocket => ("websocket", 64 * 1024, NORMAL),
             Kind::Udp => ("udp", 16 * 1024, MEDIA),
         };

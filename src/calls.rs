@@ -13,6 +13,38 @@ use p4m_sound::{Ear, STEP};
 use crate::board::audio::{self, ECHO_DELAY, audio, spawn_call};
 use crate::tasks::{MEDIA, Task, unused_stack};
 
+/// Counts [`audio::gaps`] in steps of 10 ms.
+#[derive(Default)]
+struct Gaps {
+    steps: u32,
+    first: (u32, u32),
+    last: (u32, u32),
+}
+
+impl Gaps {
+    /// Steps until the buffers are filled.
+    const START: u32 = 10;
+
+    fn step(&mut self) {
+        let now = audio::gaps();
+        self.steps += 1;
+        if self.steps <= Self::START {
+            (self.first, self.last) = (now, now);
+        }
+        // Not more often than once a second, or the log makes the next gap.
+        if self.steps.is_multiple_of(100) && now != self.last {
+            let (out, missed) = (now.0 - self.last.0, now.1 - self.last.1);
+            let second = self.steps / 100;
+            info!("gaps in second {second} of the call: {out} out, {missed} in");
+            self.last = now;
+        }
+    }
+
+    fn count(&self) -> (u32, u32) {
+        (self.last.0 - self.first.0, self.last.1 - self.first.1)
+    }
+}
+
 /// Runs until the call is over.
 pub fn converse(mut hearing: Hearing, mut speaking: Speaking) {
     let work = move || {
@@ -20,11 +52,13 @@ pub fn converse(mut hearing: Hearing, mut speaking: Speaking) {
             return error!("a call without sound");
         };
         let mut ear = Ear::new(Some(Echo::new(ECHO_DELAY, false)));
-        let before = audio::gaps();
+        // Without the start and the end, where the buffers are empty on purpose.
+        let mut gaps = Gaps::default();
         let result = audio.call(
             &mut ear,
-            move |play| {
+            |play| {
                 let goes_on = hearing.step(play);
+                gaps.step();
                 #[cfg(feature = "remote")]
                 crate::remote::calls::heard(play);
                 goes_on
@@ -35,12 +69,10 @@ pub fn converse(mut hearing: Hearing, mut speaking: Speaking) {
                 speaking.step(voice);
             },
         );
-        let gaps = audio::gaps();
+        let (out, missed) = gaps.count();
         match result {
             Ok(late) => info!(
-                "sound of the call: gaps {} out, {} in, {late} late; {} bytes of stack unused",
-                gaps.0 - before.0,
-                gaps.1 - before.1,
+                "sound of the call: gaps {out} out, {missed} in, {late} late; {} bytes of stack unused",
                 unused_stack()
             ),
             Err(e) => error!("sound of the call: {e}"),
