@@ -5,10 +5,13 @@
 //! sockets, hands in what arrives together with the time, and sends what comes out.
 //!
 //! - [`session::Session`] is all of it: give it an address and a token.
+//! - [`crypt`] encrypts what is sent between the callers.
 //! - [`signal::Signal`] is the conversation over the websocket. The session has one.
 //! - `pc` has a websocket and UDP for the PC.
 
 mod cert;
+pub mod crypt;
+mod h264;
 #[cfg(feature = "pc")]
 pub mod pc;
 mod peer;
