@@ -31,6 +31,7 @@ use ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
 use ruma::api::client::user_directory::search_users;
 use ruma::events::room::encryption::RoomEncryptionEventContent;
 use ruma::events::room::history_visibility::HistoryVisibility;
+use ruma::events::sticky::StickyDurationMs;
 use ruma::events::{AnyMessageLikeEventContent, GlobalAccountDataEventType};
 use ruma::serde::Raw;
 use ruma::{
@@ -42,7 +43,8 @@ use serde_json::json;
 use serde_json::value::to_raw_value;
 
 use crate::api::{Api, Error, Http, Result, TIMEOUT};
-use crate::room::{Event, Message, Room};
+use crate::room::{CALL_MEMBER, Event, Message, Room};
+use crate::signal::Signals;
 use crate::store::FlashCryptoStore;
 use crate::trust::TrustState;
 
@@ -53,13 +55,14 @@ const PAGE: u32 = 20;
 /// more.
 const FIRST_PAGE: u32 = 4;
 /// The state we use. Large rooms have thousands of other state events.
-const STATE_TYPES: [&str; 6] = [
+const STATE_TYPES: [&str; 7] = [
     "m.room.name",
     "m.room.canonical_alias",
     "m.room.encryption",
     "m.room.history_visibility",
     "m.room.member",
     "m.room.create",
+    CALL_MEMBER,
 ];
 const MEGOLM: &str = "m.megolm.v1.aes-sha2";
 /// We show messages from devices that nobody has verified, as other clients do.
@@ -101,10 +104,11 @@ pub struct Client {
     since: Mutex<Option<String>>,
     /// One at a time: requests of the encryption, and encrypted messages.
     outgoing: Mutex<()>,
-    sending: Mutex<()>,
+    pub(crate) sending: Mutex<()>,
     /// Set at the logout. Held while a sync is taken in.
     closed: Mutex<bool>,
     pub(crate) trust: TrustState,
+    pub(crate) signals: Signals,
 }
 
 pub(crate) fn internal(e: impl std::fmt::Display) -> Error {
@@ -199,6 +203,7 @@ impl Client {
             sending: Default::default(),
             closed: Default::default(),
             trust: Default::default(),
+            signals: Default::default(),
         })
     }
 
@@ -268,7 +273,8 @@ impl Client {
             next_batch_token: Some(response.next_batch.clone()),
         };
         let received = self.machine.receive_sync_changes(changes, &DECRYPTION);
-        let (_, new_keys) = self.block(received)?;
+        let (to_device, new_keys) = self.block(received)?;
+        self.signals.keep_to_device(to_device);
 
         if !new_keys.is_empty() {
             self.trust.new_keys.store(true, Ordering::Relaxed);
@@ -345,6 +351,7 @@ impl Client {
             room.older = news.timeline.prev_batch;
         }
         for (event, original) in timeline {
+            self.signals.keep(id, &event);
             room.add_new(&event);
             if let Some(original) = original {
                 room.keep_encrypted(&event.event_id, original);
@@ -429,6 +436,7 @@ impl Client {
             if let Some((event, None)) = self.read_event(id, &original)
                 && let Some(room) = self.rooms.lock().unwrap().get_mut(id)
             {
+                self.signals.keep(id, &event);
                 room.decrypted(&event_id, &event);
                 found = true;
             }
@@ -631,6 +639,13 @@ impl Client {
         self.deliver(id, &transaction, text)
     }
 
+    /// Either the server says so, or it did once.
+    pub fn is_encrypted(&self, id: &RoomId) -> Result<bool> {
+        let in_sync = self.with_room(id, |room| room.encryption.is_some());
+        let stored = self.block(self.machine.room_settings(id))?;
+        Ok(in_sync == Some(true) || stored.is_some())
+    }
+
     /// Send any event, encrypted if the room is. Returns its ID.
     pub fn send_event(
         &self,
@@ -639,21 +654,34 @@ impl Client {
         content: &serde_json::Value,
         transaction: &str,
     ) -> Result<String> {
+        self.send_sticky_event(id, kind, content, transaction, None)
+    }
+
+    /// Like [`Self::send_event`]. For the duration the server also hands the event
+    /// to clients that missed it (MSC4354); one that cannot do that ignores it.
+    pub fn send_sticky_event(
+        &self,
+        id: &RoomId,
+        kind: &str,
+        content: &serde_json::Value,
+        transaction: &str,
+        sticky: Option<Duration>,
+    ) -> Result<String> {
         let content: Raw<AnyMessageLikeEventContent> =
             Raw::from_json(to_raw_value(content).map_err(internal)?);
-        let in_sync = self.with_room(id, |room| room.encryption.is_some());
-        let stored = self.block(self.machine.room_settings(id))?;
-        let (kind, content) = if in_sync == Some(true) || stored.is_some() {
+        let (kind, content) = if self.is_encrypted(id)? {
             ("m.room.encrypted", self.encrypt(id, kind, &content)?)
         } else {
             (kind, content)
         };
-        let request = send_message_event::v3::Request::new_raw(
+        let mut request = send_message_event::v3::Request::new_raw(
             id.to_owned(),
             transaction.into(),
             kind.into(),
             content,
         );
+        request.sticky_duration_ms =
+            sticky.map(|d| StickyDurationMs::new_clamped(d.as_millis() as u32));
         Ok(self.api.call(request)?.event_id.to_string())
     }
 
@@ -665,16 +693,8 @@ impl Client {
     ) -> Result<Raw<AnyMessageLikeEventContent>> {
         let _sending = self.sending.lock().unwrap();
         let (users, settings) = self.recipients(id)?;
+        self.open_sessions(&users)?;
         let users = || users.iter().map(Deref::deref);
-
-        self.block(self.machine.update_tracked_users(users()))?;
-        self.send_outgoing()?;
-        if let Some((request_id, request)) =
-            self.block(self.machine.get_missing_sessions(users()))?
-        {
-            let response = self.api.call(request)?;
-            self.block(self.machine.mark_request_as_sent(&request_id, &response))?;
-        }
         for request in self.block(self.machine.share_room_key(id, users(), settings))? {
             let response = self.api.call(send_event_to_device::v3::Request::new_raw(
                 request.event_type.clone(),
@@ -691,11 +711,32 @@ impl Client {
         Ok(self.block(encrypted)?.content.cast_unchecked())
     }
 
+    /// Get to know the devices of these users, so that something can be encrypted
+    /// for them. Needs the lock `sending`.
+    pub(crate) fn open_sessions(&self, users: &[OwnedUserId]) -> Result<()> {
+        let users = || users.iter().map(Deref::deref);
+        self.block(self.machine.update_tracked_users(users()))?;
+        self.send_outgoing()?;
+        if let Some((request_id, request)) =
+            self.block(self.machine.get_missing_sessions(users()))?
+        {
+            let response = self.api.call(request)?;
+            self.block(self.machine.mark_request_as_sent(&request_id, &response))?;
+        }
+        Ok(())
+    }
+
     /// Everybody who gets the key of a message, and how it is encrypted.
     fn recipients(&self, id: &RoomId) -> Result<(Vec<OwnedUserId>, EncryptionSettings)> {
+        self.load_members(id)?;
+        self.known_recipients(id)
+    }
+
+    /// Get the complete member list once. The sync keeps it up to date.
+    pub fn load_members(&self, id: &RoomId) -> Result<()> {
         let complete = self.with_room(id, |room| room.members_complete);
         if complete.ok_or_else(|| internal("not in this room"))? {
-            return self.known_recipients(id);
+            return Ok(());
         }
         let mut request = get_member_events::v3::Request::new(id.to_owned());
         // As of the last sync, so that the next one continues from there.
@@ -707,7 +748,7 @@ impl Client {
             }
             room.members_complete = true;
         }
-        self.known_recipients(id)
+        Ok(())
     }
 
     fn known_recipients(&self, id: &RoomId) -> Result<(Vec<OwnedUserId>, EncryptionSettings)> {

@@ -1,0 +1,19 @@
+[package]
+name = "p4m-rtc"
+version = "0.1.0"
+edition = "2024"
+description = "Calls with Element Call: who is in them, ringing, media keys"
+
+[dependencies]
+getrandom = "0.4"
+log = "0.4"
+p4m-client = { path = "../client" }
+ruma = { version = "0.18.0", features = ["client-api-c", "unstable-msc4195"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+zeroize = "1"
+
+[dev-dependencies]
+http = "1"
+p4m-client = { path = "../client", features = ["pc"] }
+p4m-core = { path = "../core" }

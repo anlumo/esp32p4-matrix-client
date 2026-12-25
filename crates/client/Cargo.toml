@@ -18,9 +18,10 @@ getrandom = { version = "0.4", optional = true }
 http = "1"
 log = "0.4"
 matrix-sdk-common = { version = "0.21.0", default-features = false }
-matrix-sdk-crypto = { version = "0.21.0", default-features = false }
+matrix-sdk-crypto = { version = "0.21.0", default-features = false, features = ["experimental-send-custom-to-device"] }
 p4m-core = { path = "../core" }
-ruma = { version = "0.18.0", features = ["client-api-c"] }
+# The unstable parts are for calls.
+ruma = { version = "0.18.0", features = ["client-api-c", "unstable-msc4140", "unstable-msc4195", "unstable-msc4354"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

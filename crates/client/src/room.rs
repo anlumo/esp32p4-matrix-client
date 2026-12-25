@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 use serde_json::Value;
 
+/// State event of a device that is in the room's call.
+pub const CALL_MEMBER: &str = "org.matrix.msc3401.call.member";
+
 /// Messages kept per room. Older ones can be loaded again.
 const MAX_MESSAGES: usize = 300;
 
@@ -96,9 +99,25 @@ pub struct Room {
     pub older: Option<String>,
     /// Edits whose message is not loaded: message, sender, new content.
     edits: HashMap<String, (String, Body)>,
+    /// Who created the room. In newer rooms they may do everything.
+    pub creators: Vec<String>,
+    /// The devices in the call, by state key. Read by the crate `p4m-rtc`.
+    call: BTreeMap<String, Event>,
 }
 
 impl Room {
+    /// The events of the devices that are in the call or were when they vanished.
+    pub fn call_members(&self) -> impl Iterator<Item = &Event> {
+        self.call.values()
+    }
+
+    /// Whether a user is in the room. Only sure with `members_complete`.
+    pub fn has_joined(&self, user: &str) -> bool {
+        self.members
+            .get(user)
+            .is_some_and(|m| m.membership == "join")
+    }
+
     /// Newest last.
     pub fn messages(&self) -> &[Message] {
         &self.messages
@@ -170,6 +189,23 @@ impl Room {
                     membership: text("membership").unwrap_or_default(),
                 };
                 self.members.insert(user, member);
+            }
+            "m.room.create" => {
+                let more = event.content.get("additional_creators");
+                let more = more.and_then(Value::as_array).into_iter().flatten();
+                let more = more.filter_map(Value::as_str).map(String::from);
+                self.creators = std::iter::once(event.sender.clone()).chain(more).collect();
+            }
+            CALL_MEMBER => {
+                let Some(key) = event.state_key.clone() else {
+                    return;
+                };
+                // Somebody who left has an empty event.
+                if event.content.as_object().is_none_or(|c| c.is_empty()) {
+                    self.call.remove(&key);
+                } else {
+                    self.call.insert(key, event.clone());
+                }
             }
             _ => {}
         }
@@ -394,6 +430,25 @@ mod tests {
 
     fn event(value: Value) -> Event {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn devices_join_and_leave_the_call() {
+        let member = |content: Value| {
+            event(json!({
+                "type": CALL_MEMBER, "state_key": "_@a:b_DEV_m.call", "sender": "@a:b",
+                "event_id": "$1", "content": content,
+            }))
+        };
+        let mut room = Room::default();
+        room.add_new(&member(json!({"device_id": "DEV"})));
+        let device = |room: &Room| {
+            let mut members = room.call_members();
+            members.next().map(|e| e.content["device_id"].clone())
+        };
+        assert_eq!(device(&room), Some(json!("DEV")));
+        room.add_new(&member(json!({})));
+        assert_eq!(device(&room), None);
     }
 
     fn text(id: &str, sender: &str, body: &str) -> Event {

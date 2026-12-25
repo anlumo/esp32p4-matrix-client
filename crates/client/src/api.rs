@@ -212,6 +212,38 @@ impl Api {
         &self.base_url
     }
 
+    /// Whether the server names this among its `unstable_features`.
+    pub fn supports(&self, feature: &str) -> bool {
+        self.versions.features.iter().any(|f| f.as_str() == feature)
+    }
+
+    /// Ask a server that is not the homeserver, without our access token. With a
+    /// body it is sent as JSON.
+    pub fn call_other(
+        &self,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        // What another server or user names must not be less secure than the
+        // homeserver, which may have an open connection only if the user typed that.
+        if !url.starts_with("https://") && self.base_url.starts_with("https://") {
+            return Err(Error::Protocol(format!("{url} is not secure")));
+        }
+        let request = match body {
+            Some(_) => Request::post(url).header("content-type", "application/json"),
+            None => Request::get(url),
+        };
+        let body = body.map_or(Vec::new(), |b| b.to_string().into_bytes());
+        let request = request
+            .body(body)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        let response = self.http.send(request, TIMEOUT).map_err(Error::Offline)?;
+        if response.status().as_u16() >= 400 {
+            return Err(server_error(response).into());
+        }
+        serde_json::from_slice(response.body()).map_err(|e| Error::Protocol(e.to_string()))
+    }
+
     pub fn call<R>(&self, request: R) -> Result<R::IncomingResponse>
     where
         R: OutgoingRequest,

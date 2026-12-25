@@ -6,5 +6,6 @@ pub mod client;
 #[cfg(feature = "pc")]
 pub mod pc;
 pub mod room;
+pub mod signal;
 pub mod store;
 pub mod trust;

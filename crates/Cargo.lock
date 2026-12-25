@@ -3552,6 +3552,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "p4m-rtc"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "http",
+ "log",
+ "p4m-client",
+ "p4m-core",
+ "ruma",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "p4m-sim"
 version = "0.1.0"
 dependencies = [
