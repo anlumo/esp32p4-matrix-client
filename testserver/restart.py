@@ -75,8 +75,8 @@ class Display(Shell):
 
     def on(self):
         program = HERE.parent / "crates/target/x86_64-unknown-linux-gnu/debug/examples/shell"
-        Shell.count += 1
-        self.log = SHOTS / f"shell-{Shell.count}.log"
+        name = self.user[1:].split(":")[0]
+        self.log = SHOTS / f"{name}-{len(self.logs) + 1}.log"
         self.logs.append(self.log)
         self.out = open(self.log, "w")
         name = self.user[1:].split(":")[0]
