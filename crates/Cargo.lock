@@ -3814,6 +3814,8 @@ name = "p4m-core"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "image-webp",
+ "png",
 ]
 
 [[package]]
@@ -3857,6 +3859,7 @@ dependencies = [
 name = "p4m-sim"
 version = "0.1.0"
 dependencies = [
+ "http",
  "log",
  "p4m-app",
  "p4m-client",

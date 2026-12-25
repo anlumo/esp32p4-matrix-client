@@ -1,0 +1,104 @@
+import { Theme } from "theme.slint";
+import { IconButton, Icons, Busy } from "widgets.slint";
+
+export enum PictureState {
+    // Not loaded, and nobody asked for it yet.
+    waiting,
+    loading,
+    ready,
+    failed,
+}
+
+// A picture in a conversation.
+export struct ChatPicture {
+    // Empty for messages without one.
+    key: string,
+    state: PictureState,
+    // In pixels; what the sender claims until it is loaded.
+    width: int,
+    height: int,
+    pixels: image,
+    // Why it failed.
+    hint: string,
+}
+
+// The large one over the whole screen.
+export global Viewer {
+    in-out property <bool> shown;
+    in property <PictureState> state;
+    in property <image> pixels;
+    in property <string> hint;
+
+    callback open(key: string);
+    callback close();
+}
+
+export component PictureBox inherits Rectangle {
+    in property <ChatPicture> entry;
+    // It is in view, but not loaded.
+    callback seen();
+    // Large enough to touch, and for the hint.
+    width: max(entry.width * 1px, entry.state == PictureState.failed ? 280px : 56px);
+    height: max(entry.height * 1px, entry.state == PictureState.failed ? 110px : 56px);
+    border-radius: 6px;
+    background: entry.state == PictureState.ready ? transparent : Theme.panel;
+
+    // A moment later, so that scrolling past loads nothing.
+    Timer {
+        interval: 150ms;
+        running: entry.state == PictureState.waiting && root.absolute-position.y < 720px
+            && root.absolute-position.y + root.height > 0px;
+        triggered => { root.seen(); }
+    }
+    if entry.state == PictureState.ready: Image {
+        width: entry.width * 1px;
+        height: entry.height * 1px;
+        source: entry.pixels;
+    }
+    if entry.state == PictureState.failed: Text {
+        width: parent.width - 24px;
+        height: parent.height - 16px;
+        text: entry.hint;
+        font-size: Theme.small;
+        color: Theme.muted;
+        wrap: word-wrap;
+        overflow: elide;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if entry.state == PictureState.waiting || entry.state == PictureState.loading: Text {
+        text: root.width < 120px ? "…" : "Bild wird geladen…";
+        font-size: Theme.small;
+        color: Theme.muted;
+    }
+    TouchArea { clicked => { Viewer.open(entry.key); } }
+}
+
+export component PictureView inherits Rectangle {
+    background: Theme.bg;
+    // Touching it anywhere closes it, and nothing reaches the chat below.
+    TouchArea { clicked => { Viewer.close(); } }
+    if Viewer.state == PictureState.ready: Image {
+        width: Viewer.pixels.width * 1px;
+        height: Viewer.pixels.height * 1px;
+        source: Viewer.pixels;
+    }
+    if Viewer.state != PictureState.ready: VerticalLayout {
+        alignment: center;
+        spacing: 24px;
+        Text {
+            text: Viewer.state == PictureState.failed ? Viewer.hint : "Bild wird geladen…";
+            font-size: Theme.title;
+            color: Theme.muted;
+            horizontal-alignment: center;
+        }
+        if Viewer.state == PictureState.loading: Busy { }
+    }
+    IconButton {
+        x: 16px;
+        y: 16px;
+        commands: Icons.close;
+        face: Theme.raised;
+        clicked => { Viewer.close(); }
+    }
+}

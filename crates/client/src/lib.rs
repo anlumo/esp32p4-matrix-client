@@ -3,6 +3,8 @@
 
 pub mod api;
 pub mod client;
+pub mod media;
+mod pack;
 #[cfg(feature = "pc")]
 pub mod pc;
 pub mod room;

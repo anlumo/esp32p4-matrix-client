@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
@@ -37,6 +37,10 @@ use crate::client::{Client, internal};
 
 /// Keys fetched from the backup in one go. Each one is a request.
 const LOOKUPS: usize = 10;
+/// From this on the oldest message keys are deleted if the backup has them, until so
+/// much is left. Below `Kv::LIMIT`, so that there always is room for new ones. In percent.
+const FULL: usize = 60;
+const ENOUGH: usize = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trust {
@@ -69,6 +73,8 @@ pub(crate) struct TrustState {
     /// Sessions that were not in the backup or of no use. Another device may upload
     /// them later, so they are looked up again, less and less often.
     looked_up: Mutex<HashMap<(OwnedRoomId, String), Lookup>>,
+    /// How full the store was after the last attempt to make room.
+    after_making_room: AtomicUsize,
 }
 
 struct Lookup {
@@ -390,6 +396,7 @@ impl Client {
         self.block(backup.save_decryption_key(Some(key), Some(current.version)))?;
         self.block(backup.enable_backup_v1(public))?;
         self.trust.looked_up.lock().unwrap().clear();
+        self.trust.after_making_room.store(0, Ordering::Relaxed);
         self.trust.new_keys.store(true, Ordering::Relaxed);
         info!("the backup of the message keys is on");
         Ok(true)
@@ -510,6 +517,51 @@ impl Client {
         result
     }
 
+    // --- A full store ---
+
+    /// Whether [`Self::make_room`] has something to do. If that did not help, it is
+    /// tried again when there is more.
+    pub fn needs_room(&self) -> bool {
+        let percent = self.kv.percent();
+        percent >= FULL && percent > self.trust.after_making_room.load(Ordering::Relaxed)
+    }
+
+    /// Delete the oldest message keys that are in the backup. They come back from there
+    /// when an old message needs one. Keys that nobody else may have are never deleted.
+    pub fn make_room(&self) -> Result<()> {
+        self.block(async { self.store.pack_old() })?;
+        if self.kv.percent() >= FULL && self.backup_is_there()? {
+            let count = self.block(self.store.delete_backed_up(ENOUGH))?;
+            info!("deleted {count} message keys that are in the backup");
+        }
+        self.kv.save_rest().map_err(internal)?;
+        let percent = self.kv.percent();
+        info!("the store is {percent} % full");
+        let after = &self.trust.after_making_room;
+        after.store(percent, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Message keys that found no room: they are gone after a restart.
+    pub fn unsaved_keys(&self) -> usize {
+        self.kv.unsaved()
+    }
+
+    /// Whether the server still has the backup that our keys are in, and we can read it.
+    fn backup_is_there(&self) -> Result<bool> {
+        let keys = self.block(self.machine.store().load_backup_keys())?;
+        let (Some(_), Some(version), true) =
+            (keys.decryption_key, keys.backup_version, self.has_backup())
+        else {
+            return Ok(false);
+        };
+        match self.api.call(get_latest_backup_info::v3::Request::new()) {
+            Ok(current) => Ok(current.version == version),
+            Err(e) if not_found(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn upload_keys(&self) -> Result<()> {
         let backup = self.machine.backup_machine();
         while self.has_backup()
@@ -517,7 +569,11 @@ impl Client {
         {
             let upload = add_backup_keys::v3::Request::new(request.version, request.rooms);
             match self.api.call(upload) {
-                Ok(response) => self.block(self.machine.mark_request_as_sent(&id, &response))?,
+                Ok(response) => {
+                    self.block(self.machine.mark_request_as_sent(&id, &response))?;
+                    // Now more can be deleted.
+                    self.trust.after_making_room.store(0, Ordering::Relaxed);
+                }
                 Err(Error::Server(e))
                     if e.status == 404 || e.code == "M_WRONG_ROOM_KEYS_VERSION" =>
                 {
@@ -545,6 +601,53 @@ mod tests {
 /// What Element does when an account is new. Only for tests.
 #[cfg(feature = "pc")]
 impl Client {
+    /// How full the store is, in percent.
+    pub fn fullness(&self) -> usize {
+        self.kv.percent()
+    }
+
+    /// Message keys that are there, and how many of them are in the backup.
+    pub fn key_counts(&self) -> Result<(usize, usize)> {
+        let counts = self.block(self.machine.backup_machine().room_key_counts())?;
+        Ok((counts.total, counts.backed_up))
+    }
+
+    /// Take in the keys of so many sessions of nobody, as if they came from the backup
+    /// or not.
+    pub fn import_made_up_keys(
+        &self,
+        room: &ruma::RoomId,
+        count: usize,
+        backed_up: bool,
+    ) -> Result<()> {
+        use matrix_sdk_crypto::types::EventEncryptionAlgorithm::MegolmV1AesSha2;
+        use matrix_sdk_crypto::vodozemac::megolm::{
+            GroupSession, InboundGroupSession, SessionConfig,
+        };
+        let sender_key = self.machine.identity_keys().curve25519;
+        let keys = (0..count).map(|_| {
+            let session = GroupSession::new(SessionConfig::version_1());
+            let key = session.session_key();
+            ExportedRoomKey {
+                algorithm: MegolmV1AesSha2,
+                room_id: room.to_owned(),
+                sender_key,
+                session_id: session.session_id(),
+                session_key: InboundGroupSession::new(&key, SessionConfig::version_1())
+                    .export_at_first_known_index(),
+                sender_claimed_keys: Default::default(),
+                forwarding_curve25519_key_chain: Vec::new(),
+                shared_history: false,
+            }
+        });
+        let keys = keys.collect();
+        let stored = self.block(self.machine.store().load_backup_keys())?;
+        let version = stored.backup_version.filter(|_| backed_up);
+        let store = self.machine.store();
+        self.block(store.import_room_keys(keys, version.as_deref(), |_, _| {}))?;
+        Ok(())
+    }
+
     /// Create an identity and sign this device with it. The server asks for no
     /// password when the account never had one.
     pub fn create_identity(&self) -> Result<()> {

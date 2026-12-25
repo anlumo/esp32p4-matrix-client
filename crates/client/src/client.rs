@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -108,7 +108,8 @@ pub struct RoomInfo {
 
 pub struct Client {
     pub(crate) api: Api,
-    kv: Arc<Kv>,
+    pub(crate) kv: Arc<Kv>,
+    pub(crate) store: FlashCryptoStore,
     pub(crate) user: OwnedUserId,
     pub(crate) device: OwnedDeviceId,
     pub(crate) machine: OlmMachine,
@@ -124,6 +125,8 @@ pub struct Client {
     pub(crate) sending: Mutex<()>,
     /// Set at the logout. Held while a sync is taken in.
     closed: Mutex<bool>,
+    /// The same for a text that is stored, which must not wait for a sync.
+    forgotten: AtomicBool,
     pub(crate) trust: TrustState,
     pub(crate) signals: Signals,
 }
@@ -198,8 +201,9 @@ impl Client {
             .enable_time()
             .build()
             .map_err(internal)?;
+        let store = FlashCryptoStore::new(kv.clone());
         let machine = OlmMachineBuilder::new(&session.user, &session.device)
-            .with_crypto_store(FlashCryptoStore::new(kv.clone()))
+            .with_crypto_store(store.clone())
             .build();
         let machine = runtime.block_on(machine).map_err(internal)?;
         // The first sync after a start does not say whose devices changed.
@@ -210,6 +214,7 @@ impl Client {
         Ok(Self {
             api: api.with_token(Some(session.token)),
             kv,
+            store,
             user: session.user,
             device: session.device,
             machine,
@@ -220,6 +225,7 @@ impl Client {
             outgoing: Default::default(),
             sending: Default::default(),
             closed: Default::default(),
+            forgotten: Default::default(),
             trust: Default::default(),
             signals: Default::default(),
         })
@@ -238,6 +244,7 @@ impl Client {
         // A sync in another task must not write its keys into the empty store.
         let mut closed = self.closed.lock().unwrap();
         *closed = true;
+        self.forgotten.store(true, Ordering::SeqCst);
         self.kv.wipe().map_err(internal)
     }
 
@@ -653,7 +660,7 @@ impl Client {
     // --- Sending ---
 
     /// Put a text into the room's messages, still unsent, and return its
-    /// transaction ID for [`Self::deliver`].
+    /// transaction ID for [`Self::keep_text`] and [`Self::deliver`].
     pub fn prepare_text(&self, id: &RoomId, text: &str) -> Option<String> {
         let transaction = TransactionId::new().to_string();
         let now = u64::from(MilliSecondsSinceUnixEpoch::now().get());
@@ -665,8 +672,8 @@ impl Client {
 
     /// Send a prepared text. The room's message shows the result.
     pub fn deliver(&self, id: &RoomId, transaction: &str, text: &str) -> Result<()> {
-        // If the power goes now, the text must neither be lost nor arrive twice.
-        if let Err(e) = self.keep_unsent(id, transaction, text) {
+        // Most are stored already, then this writes nothing.
+        if let Err(e) = self.keep_text(id, transaction, text) {
             warn!("keeping an unsent message: {e}");
         }
         let content = json!({"msgtype": "m.text", "body": text});
@@ -680,7 +687,12 @@ impl Client {
         result.map(|_| ())
     }
 
-    fn keep_unsent(&self, id: &RoomId, transaction: &str, text: &str) -> Result<()> {
+    /// Store a prepared text: from now on a power cut neither loses it nor makes it
+    /// arrive twice. Do this at once, because [`Self::deliver`] can wait for the network.
+    pub fn keep_text(&self, id: &RoomId, transaction: &str, text: &str) -> Result<()> {
+        if self.forgotten.load(Ordering::SeqCst) {
+            return Err(internal("logged out"));
+        }
         let time = self.with_room(id, |room| {
             let mut messages = room.messages().iter().rev();
             messages
@@ -693,8 +705,14 @@ impl Client {
         };
         let mut batch = Batch::default();
         let unsent = serde_json::to_vec(&unsent).map_err(internal)?;
-        batch.put(outbox(id) + transaction, unsent);
-        self.kv.write(batch).map_err(internal)
+        let key = outbox(id) + transaction;
+        batch.put(key.clone(), unsent);
+        self.kv.write(batch).map_err(internal)?;
+        if self.forgotten.load(Ordering::SeqCst) {
+            // It may have come after the store was wiped.
+            self.forget_unsent([key]);
+        }
+        Ok(())
     }
 
     /// Writes nothing if there are none.
@@ -723,6 +741,20 @@ impl Client {
             room.sending(&transaction, self.user.as_str(), unsent.time, &unsent.text);
             room.sent(&transaction, None);
         }
+    }
+
+    /// Remove a failed text from the room's messages; [`Self::forget_text`] is the other
+    /// half. False if it is not there or on its way again.
+    pub fn drop_unsent(&self, id: &RoomId, transaction: &str) -> bool {
+        let mut rooms = self.rooms.lock().unwrap();
+        rooms
+            .get_mut(id)
+            .is_some_and(|r| r.drop_unsent(transaction))
+    }
+
+    /// Remove a text from the store.
+    pub fn forget_text(&self, id: &RoomId, transaction: &str) {
+        self.forget_unsent([outbox(id) + transaction]);
     }
 
     /// Take a failed text up again, for [`Self::deliver`].

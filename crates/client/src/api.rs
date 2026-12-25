@@ -259,6 +259,27 @@ impl Api {
         R::Authentication: Auth,
         R::PathBuilder: Path,
     {
+        let (parts, body) = self.exchange(request, timeout)?.into_parts();
+        R::IncomingResponse::try_from_http_response(Response::from_parts(parts, &body[..]))
+            .map_err(|e| Error::Protocol(e.to_string()))
+    }
+
+    /// Only the content of the answer. For files: ruma would copy them.
+    pub fn download<R>(&self, request: R) -> Result<Vec<u8>>
+    where
+        R: OutgoingRequest,
+        R::Authentication: Auth,
+        R::PathBuilder: Path,
+    {
+        Ok(self.exchange(request, TIMEOUT)?.into_body())
+    }
+
+    fn exchange<R>(&self, request: R, timeout: Duration) -> Result<Response<Vec<u8>>>
+    where
+        R: OutgoingRequest,
+        R::Authentication: Auth,
+        R::PathBuilder: Path,
+    {
         let token = match &self.token {
             Some(token) => SendAccessToken::IfRequired(token),
             None => SendAccessToken::None,
@@ -274,9 +295,7 @@ impl Api {
         if response.status().as_u16() >= 400 {
             return Err(server_error(response).into());
         }
-        let (parts, body) = response.into_parts();
-        R::IncomingResponse::try_from_http_response(Response::from_parts(parts, &body[..]))
-            .map_err(|e| Error::Protocol(e.to_string()))
+        Ok(response)
     }
 }
 
