@@ -95,6 +95,7 @@ export global Icons {
     out property <string> backspace: "M 9 5 L 21 5 L 21 19 L 9 19 L 3 12 Z M 12 9 L 18 15 M 18 9 L 12 15";
     out property <string> shift: "M 12 4 L 20 13 L 16 13 L 16 20 L 8 20 L 8 13 L 4 13 Z";
     out property <string> eye: "M 2 12 C 6 5 18 5 22 12 C 18 19 6 19 2 12 M 12 15 C 13.7 15 15 13.7 15 12 C 15 10.3 13.7 9 12 9 C 10.3 9 9 10.3 9 12 C 9 13.7 10.3 15 12 15";
+    out property <string> moon: "M 21 12.8 A 9 9 0 1 1 11.2 3 A 7 7 0 0 0 21 12.8 Z";
     out property <string> keyboard: "M 2 6 L 22 6 L 22 18 L 2 18 Z M 6 10 L 6.1 10 M 10 10 L 10.1 10 M 14 10 L 14.1 10 M 18 10 L 18.1 10 M 8 14 L 16 14";
 }
 
@@ -262,7 +263,8 @@ export component Switch inherits Rectangle {
     HorizontalLayout {
         spacing: 24px;
         Text {
-            width: 140px;
+            // The text next to it starts where the sliders do.
+            width: 160px;
             text: root.label;
             font-size: Theme.body;
             color: Theme.text;

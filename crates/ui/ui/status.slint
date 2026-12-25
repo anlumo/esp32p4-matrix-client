@@ -1,6 +1,26 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "widgets.slint";
+
 // Nothing makes a sound by itself, and calls do not take over the screen.
 export global DoNotDisturb {
     in-out property <bool> on;
     // The user has switched it.
     callback keep(on: bool);
+}
+
+// Small icons at the top right, above all pages. It has no touch area, so touches
+// reach what is below. Every icon has its own place, whatever else is shown; there
+// is room for a second one below the moon.
+export component StatusArea inherits Rectangle {
+    width: Theme.status-width;
+    height: 72px;
+    if DoNotDisturb.on: Icon {
+        x: 8px;
+        y: 10px;
+        width: 24px;
+        height: 24px;
+        commands: Icons.moon;
+        fill: self.color;
+        stroke-width: 1px;
+    }
 }

@@ -393,14 +393,14 @@ export component ChatView inherits Rectangle {
             height: 76px;
             Text {
                 x: 24px;
-                width: parent.width - 48px - (Chat.encrypted ? 40px : 0px);
+                width: parent.width - 24px - Theme.status-width - (Chat.encrypted ? 40px : 0px);
                 text: Chat.title;
                 font-size: Theme.title;
                 color: Theme.text;
                 overflow: elide;
             }
             if Chat.encrypted: Icon {
-                x: parent.width - 48px;
+                x: parent.width - Theme.status-width - self.width;
                 y: 25px;
                 width: 24px;
                 height: 24px;
