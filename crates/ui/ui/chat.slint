@@ -1,8 +1,9 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider } from "widgets.slint";
+import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider, Switch } from "widgets.slint";
 import { Keyboard } from "keyboard.slint";
 import { Nav } from "login.slint";
+import { DoNotDisturb } from "status.slint";
 import { Verify, TrustLevel, People } from "verify.slint";
 
 export struct RoomRow {
@@ -551,6 +552,12 @@ export component ChatView inherits Rectangle {
                     percent <=> Volume.microphone;
                     show(percent) => { Volume.show-microphone(percent); }
                     keep(percent) => { Volume.keep-microphone(percent); }
+                }
+                Switch {
+                    label: "Nicht stören";
+                    detail: "Kein Klingeln, Anrufe sind nur in ihrem Chat zu sehen";
+                    on <=> DoNotDisturb.on;
+                    switched(on) => { DoNotDisturb.keep(on); }
                 }
             }
             if sure: Text {

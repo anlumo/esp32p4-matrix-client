@@ -250,6 +250,57 @@ export component Slider inherits Rectangle {
     }
 }
 
+// One setting that is on or off. The whole row can be touched.
+export component Switch inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in-out property <bool> on;
+    callback switched(on: bool);
+
+    height: 60px;
+    border-radius: Theme.radius;
+    HorizontalLayout {
+        spacing: 24px;
+        Text {
+            width: 140px;
+            text: root.label;
+            font-size: Theme.body;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.detail;
+            font-size: Theme.small;
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            width: 76px;
+            Rectangle {
+                height: 40px;
+                border-radius: self.height / 2;
+                background: root.on ? (touch.pressed ? Theme.accent-pressed : Theme.accent)
+                    : touch.pressed ? Theme.raised-pressed : Theme.raised;
+                Rectangle {
+                    x: root.on ? parent.width - self.width - 4px : 4px;
+                    width: 32px;
+                    height: 32px;
+                    border-radius: 16px;
+                    background: Theme.text;
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.on = !root.on;
+            root.switched(root.on);
+        }
+    }
+}
+
 // Three dots taking turns; cheap to redraw.
 export component Busy inherits HorizontalLayout {
     property <int> step: mod(floor(animation-tick() / 350ms), 3);

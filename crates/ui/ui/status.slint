@@ -1,0 +1,6 @@
+// Nothing makes a sound by itself, and calls do not take over the screen.
+export global DoNotDisturb {
+    in-out property <bool> on;
+    // The user has switched it.
+    callback keep(on: bool);
+}
