@@ -17,7 +17,7 @@ use p4m_app::matrix::{Matrix, Update};
 use p4m_sim::host::PcHost;
 use p4m_sim::Sim;
 use p4m_ui::slint::{ComponentHandle, Model};
-use p4m_ui::{Call, CallStep, Chat, Login, Page};
+use p4m_ui::{Call, CallStep, Chat, DoNotDisturb, Login, Page};
 use ruma::{OwnedRoomId, UserId};
 
 /// An app without screens.
@@ -67,7 +67,7 @@ const HANG_UP: (f32, f32) = (640.0, 630.0);
 const MUTE: (f32, f32) = (150.0, 630.0);
 const SHRINK: (f32, f32) = (50.0, 46.0);
 const BADGE: (f32, f32) = (180.0, 38.0);
-const PHONE: (f32, f32) = (1240.0, 38.0);
+const PHONE: (f32, f32) = (1212.0, 38.0);
 
 fn tap(device: &mut Device, (x, y): (f32, f32)) {
     device.sim.tap(x, y);
@@ -205,6 +205,24 @@ fn calls() {
     device.sim.shoot("call-7-over");
     over(&mut device, &peer);
 
+    println!("--- \"Do not disturb\": nothing rings, but the chat shows the call ---");
+    device.sim.app.global::<DoNotDisturb>().set_on(true);
+    peer.matrix.call(&room);
+    device.wait("their call in the chat", |sim| {
+        sim.app.global::<Call>().get_in_room() == 1
+    });
+    let end = Instant::now() + Duration::from_secs(2);
+    device.wait("a moment", |_| Instant::now() >= end);
+    assert_eq!(step(&device.sim), CallStep::None);
+    assert!(!device.host.rings.load(Ordering::Relaxed));
+    assert_eq!(peer.phase(), Some(Phase::Calling));
+    device.sim.shoot("call-8-quiet");
+    tap(&mut device, PHONE);
+    talk(&mut device, &peer);
+    hang_up(&mut device);
+    over(&mut device, &peer);
+    device.sim.app.global::<DoNotDisturb>().set_on(false);
+
     println!("--- We call and they decline ---");
     tap(&mut device, PHONE);
     device.wait("ringing there", |_| peer.phase() == Some(Phase::Incoming));
@@ -246,10 +264,14 @@ fn calls() {
     device.wait("ringing there", |_| peer.phase() == Some(Phase::Incoming));
     hang_up(&mut device);
     tap(&mut device, PHONE);
-    device.wait("ringing there again", |_| {
-        peer.phase() == Some(Phase::Incoming)
+    // It can still be the first one that rings there. That is over after accepting it, and
+    // then the second one rings.
+    device.wait("accepting", |sim| {
+        if peer.phase() == Some(Phase::Incoming) {
+            peer.matrix.accept_call();
+        }
+        step(sim) == CallStep::Talking && peer.phase() == Some(Phase::Talking)
     });
-    peer.matrix.accept_call();
     talk(&mut device, &peer);
 
     println!("--- The login ends during a call ---");

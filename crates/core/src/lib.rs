@@ -4,6 +4,7 @@
 pub mod clock;
 pub mod kv;
 pub mod portal;
+pub mod quiet;
 pub mod sas;
 pub mod volume;
 pub mod wifi;

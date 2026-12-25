@@ -27,7 +27,9 @@ use log::{error, info};
 use p4m_app::matrix::{Matrix, Update};
 use p4m_app::ui::Ui;
 use p4m_ui::slint::{ComponentHandle, ModelRc, VecModel};
-use p4m_ui::{App, Backlight, Call, KeyboardInput, Nav, Network, Page, Volume, WifiStep};
+use p4m_ui::{
+    App, Backlight, Call, DoNotDisturb, KeyboardInput, Nav, Network, Page, Volume, WifiStep,
+};
 
 use board::audio;
 use board::display::{Display, set_backlight};
@@ -68,7 +70,7 @@ fn main() {
         "first picture is on the glass, brightness {} %",
         settings.brightness()
     );
-    connect_levels(&screen.app);
+    connect_settings(&screen.app);
 
     let (events, inbox) = channel();
     info!("I2C devices: {:02X?}", board::scan_i2c());
@@ -134,8 +136,8 @@ fn main() {
     }
 }
 
-/// The sliders in the menu.
-fn connect_levels(app: &App) {
+/// The sliders and the switch in the menu.
+fn connect_settings(app: &App) {
     let backlight = app.global::<Backlight>();
     let volume = app.global::<Volume>();
     backlight.on_show(|percent| set_backlight(percent as u32));
@@ -151,11 +153,15 @@ fn connect_levels(app: &App) {
     });
     let settings = match Settings::open() {
         Ok(settings) => Rc::new(settings),
-        Err(e) => return error!("no settings for the sliders: {e}"),
+        Err(e) => return error!("no settings for the menu: {e}"),
     };
     backlight.set_percent(settings.brightness() as i32);
     volume.set_speaker(settings.speaker() as i32);
     volume.set_microphone(settings.microphone() as i32);
+    let quiet = app.global::<DoNotDisturb>();
+    quiet.set_on(settings.do_not_disturb());
+    let to = settings.clone();
+    quiet.on_keep(move |on| to.save_do_not_disturb(on));
     let to = settings.clone();
     backlight.on_keep(move |percent| to.save_brightness(percent as u32));
     let to = settings.clone();

@@ -4,8 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use p4m_core::quiet::{Allowed, Cause, allowed};
 use p4m_ui::slint::{ComponentHandle, Timer, TimerMode, Weak};
-use p4m_ui::{App, Call, CallStep, Volume};
+use p4m_ui::{App, Call, CallStep, DoNotDisturb, Volume};
 
 use crate::calls::{Ending, Phase, View};
 use crate::matrix::Matrix;
@@ -28,9 +29,9 @@ pub struct CallUi {
 
 /// The one place that decides whether an incoming call may ring and take over the
 /// screen. Otherwise only its chat shows that there is a call.
-fn may_ring(_app: &App) -> bool {
-    // The switch "Nicht stören" comes from the branch feature/ui.
-    true
+fn may_ring(app: &App) -> Allowed {
+    let quiet = app.global::<DoNotDisturb>().get_on();
+    allowed(Cause::IncomingCall, quiet)
 }
 
 impl CallUi {
@@ -89,9 +90,9 @@ impl CallUi {
         };
         let page = app.global::<Call>();
         if incoming(&view) != incoming(&before) {
-            let ring = incoming(&view) && may_ring(&app);
-            self.matrix.ring(ring);
-            if incoming(&view) && !ring {
+            let may = may_ring(&app);
+            self.matrix.ring(incoming(&view) && may.sound);
+            if incoming(&view) && !may.screen {
                 self.shown.replace(None);
                 return;
             }

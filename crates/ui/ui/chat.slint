@@ -1,9 +1,10 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider } from "widgets.slint";
+import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider, Switch } from "widgets.slint";
 import { Keyboard } from "keyboard.slint";
 import { Nav } from "login.slint";
 import { Call, CallStep } from "call.slint";
+import { DoNotDisturb } from "status.slint";
 import { Verify, TrustLevel, People } from "verify.slint";
 
 export struct RoomRow {
@@ -388,19 +389,25 @@ export component ChatView inherits Rectangle {
         height: root.free-height;
         visible: Chat.room != "" && !Chat.menu;
 
+        // Touching the heading puts the keyboard away. Below the buttons in it.
+        if root.typing: TouchArea {
+            y: 0;
+            height: 76px;
+            clicked => { composer.drop-focus(); }
+        }
         Rectangle {
             y: 0;
             height: 76px;
             Text {
                 x: 24px;
-                width: parent.width - 100px - (Chat.encrypted ? 40px : 0px) - (Call.in-room > 0 ? 130px : 0px);
+                width: parent.width - 60px - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - (Chat.encrypted ? 24px : 0px);
                 text: Chat.title;
                 font-size: Theme.title;
                 color: Theme.text;
                 overflow: elide;
             }
             if Chat.encrypted: Icon {
-                x: parent.width - 108px - (Call.in-room > 0 ? 130px : 0px);
+                x: parent.width - Theme.status-width - (Chat.invited ? 0px : Call.in-room > 0 ? 184px : 64px) - self.width;
                 y: 25px;
                 width: 24px;
                 height: 24px;
@@ -408,14 +415,15 @@ export component ChatView inherits Rectangle {
                 color: Theme.accent;
             }
             if !Chat.invited && Call.in-room == 0: IconButton {
-                x: parent.width - self.width - 10px;
+                x: parent.width - Theme.status-width - self.width;
                 commands: Icons.phone;
                 enabled: Call.step == CallStep.none;
                 clicked => { composer.drop-focus(); Call.start(); }
             }
             if !Chat.invited && Call.in-room > 0: Button {
-                x: parent.width - self.width - 14px;
-                width: 176px;
+                x: parent.width - Theme.status-width - self.width;
+                width: 172px;
+                height: 52px;
                 text: "Mitreden (" + Call.in-room + ")";
                 kind: ButtonKind.primary;
                 enabled: Call.step == CallStep.none || Call.step == CallStep.over;
@@ -431,13 +439,6 @@ export component ChatView inherits Rectangle {
             y: 76px;
             height: parent.height - 76px - 80px;
             visible: !Chat.invited;
-        }
-        // Touching the messages puts the keyboard away.
-        if root.typing: TouchArea {
-            y: 0;
-            width: parent.width - 200px;
-            height: 76px;
-            clicked => { composer.drop-focus(); }
         }
         composer := Field {
             x: 16px;
@@ -567,6 +568,12 @@ export component ChatView inherits Rectangle {
                     percent <=> Volume.microphone;
                     show(percent) => { Volume.show-microphone(percent); }
                     keep(percent) => { Volume.keep-microphone(percent); }
+                }
+                Switch {
+                    label: "Nicht stören";
+                    detail: "Kein Klingeln, Anrufe sind nur in ihrem Chat zu sehen";
+                    on <=> DoNotDisturb.on;
+                    switched(on) => { DoNotDisturb.keep(on); }
                 }
             }
             if sure: Text {
