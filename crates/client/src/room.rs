@@ -1,0 +1,587 @@
+//! What is known about a room: name, members, messages. No network and no
+//! encryption in here; the client hands in events that are already decrypted.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Messages kept per room. Older ones can be loaded again.
+const MAX_MESSAGES: usize = 300;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Event {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub event_id: String,
+    #[serde(default)]
+    pub sender: String,
+    /// Milliseconds since 1970.
+    #[serde(default)]
+    pub origin_server_ts: u64,
+    #[serde(default)]
+    pub content: Value,
+    pub state_key: Option<String>,
+    pub redacts: Option<String>,
+    #[serde(default)]
+    pub unsigned: Unsigned,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Unsigned {
+    /// Set on our own messages, to find the one that is already on the screen.
+    pub transaction_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Body {
+    Text(String),
+    /// "/me" messages.
+    Emote(String),
+    /// From bots.
+    Notice(String),
+    /// Image, file and so on: the message type and its text.
+    Attachment {
+        kind: String,
+        name: String,
+    },
+    /// The key is missing. It can still arrive.
+    Undecryptable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendState {
+    Sent,
+    Sending,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    /// Empty until the server has it.
+    pub id: String,
+    pub transaction: Option<String>,
+    pub sender: String,
+    pub time: u64,
+    pub body: Body,
+    pub edited: bool,
+    pub state: SendState,
+    /// The event as the server sent it, while it cannot be decrypted.
+    pub encrypted: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Member {
+    pub name: Option<String>,
+    pub membership: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Room {
+    pub invited: bool,
+    name: Option<String>,
+    alias: Option<String>,
+    pub heroes: Vec<String>,
+    members: BTreeMap<String, Member>,
+    /// `members` has everybody. The sync only mentions those who write.
+    pub members_complete: bool,
+    /// Content of `m.room.encryption`. Never goes away again.
+    pub encryption: Option<Value>,
+    pub history_visibility: Option<String>,
+    pub unread: u64,
+    pub highlights: u64,
+    messages: Vec<Message>,
+    /// Where older messages start; `None` at the beginning of the room.
+    pub older: Option<String>,
+    /// Edits whose message is not loaded: message, sender, new content.
+    edits: HashMap<String, (String, Body)>,
+}
+
+impl Room {
+    /// Newest last.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// The room's own name, or else the names of the people in it.
+    pub fn display_name(&self, own_user: &str) -> Option<String> {
+        if let Some(name) = self.name.as_ref().or(self.alias.as_ref()) {
+            return Some(name.clone());
+        }
+        let names: Vec<&str> = if self.heroes.is_empty() {
+            let present = self.members.iter().filter(|(user, member)| {
+                *user != own_user && matches!(&*member.membership, "join" | "invite")
+            });
+            present
+                .take(5)
+                .map(|(user, _)| self.member_name(user))
+                .collect()
+        } else {
+            self.heroes
+                .iter()
+                .map(|user| self.member_name(user))
+                .collect()
+        };
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
+    /// Whether the name and membership of a user are known.
+    pub fn knows_member(&self, user: &str) -> bool {
+        self.members.contains_key(user)
+    }
+
+    /// Display name, or the user ID.
+    pub fn member_name<'a>(&'a self, user: &'a str) -> &'a str {
+        let member = self.members.get(user);
+        member.and_then(|m| m.name.as_deref()).unwrap_or(user)
+    }
+
+    /// Who gets the keys of our messages.
+    pub fn recipients(&self) -> impl Iterator<Item = &String> {
+        // Invited people may read from their invitation on, unless the room says
+        // that only members may.
+        let invited = self.history_visibility.as_deref() != Some("joined");
+        self.members
+            .iter()
+            .filter(move |(_, m)| m.membership == "join" || invited && m.membership == "invite")
+            .map(|(user, _)| user)
+    }
+
+    /// State from the sync, an invitation or the member list.
+    pub fn set_state(&mut self, event: &Event) {
+        let text = |field: &str| {
+            let value = event.content.get(field).and_then(Value::as_str);
+            value.filter(|v| !v.trim().is_empty()).map(String::from)
+        };
+        match &*event.kind {
+            "m.room.name" => self.name = text("name"),
+            "m.room.canonical_alias" => self.alias = text("alias"),
+            "m.room.history_visibility" => self.history_visibility = text("history_visibility"),
+            "m.room.encryption" if event.content.get("algorithm").is_some() => {
+                self.encryption = Some(event.content.clone());
+            }
+            "m.room.member" => {
+                let Some(user) = event.state_key.clone() else {
+                    return;
+                };
+                let member = Member {
+                    name: text("displayname"),
+                    membership: text("membership").unwrap_or_default(),
+                };
+                self.members.insert(user, member);
+            }
+            _ => {}
+        }
+    }
+
+    /// The server left out messages: what we have no longer connects to the new
+    /// ones. Messages on their way out stay.
+    pub fn start_over(&mut self) {
+        self.messages.retain(|m| m.state != SendState::Sent);
+        self.edits.clear();
+    }
+
+    /// An event at the end of the timeline.
+    pub fn add_new(&mut self, event: &Event) {
+        if event.state_key.is_some() {
+            self.set_state(event);
+        } else if let Some(message) = self.read(event) {
+            self.append(message);
+        }
+        if self.messages.len() > MAX_MESSAGES {
+            let extra = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..extra);
+        }
+    }
+
+    /// An event before everything that is loaded.
+    pub fn add_older(&mut self, event: &Event) {
+        if event.state_key.is_none()
+            && !self.messages.iter().any(|m| m.id == event.event_id)
+            && let Some(message) = self.read(event)
+        {
+            self.messages.insert(0, message);
+        }
+    }
+
+    /// The message of an event. Edits and redactions change others instead.
+    fn read(&mut self, event: &Event) -> Option<Message> {
+        match &*event.kind {
+            "m.room.redaction" => {
+                let target = event.content.get("redacts").and_then(Value::as_str);
+                let target = target.or(event.redacts.as_deref())?;
+                self.messages.retain(|m| m.id.is_empty() || m.id != target);
+                return None;
+            }
+            "m.room.message" | "m.room.encrypted" => {}
+            _ => return None,
+        }
+        if let Some((target, content)) = edit_of(event) {
+            let body = read_body(content)?;
+            let message = self.messages.iter_mut().find(|m| m.id == target);
+            match message {
+                // Only the author may edit.
+                Some(message) if message.sender == event.sender => {
+                    message.body = body;
+                    message.edited = true;
+                }
+                Some(_) => {}
+                None => {
+                    // Going backwards, the newest edit comes first and counts.
+                    let edit = (event.sender.clone(), body);
+                    self.edits.entry(target.into()).or_insert(edit);
+                }
+            }
+            return None;
+        }
+        let body = match &*event.kind {
+            "m.room.encrypted" => Body::Undecryptable,
+            _ => read_body(&event.content)?,
+        };
+        let mut message = Message {
+            id: event.event_id.clone(),
+            transaction: event.unsigned.transaction_id.clone(),
+            sender: event.sender.clone(),
+            time: event.origin_server_ts,
+            body,
+            edited: false,
+            state: SendState::Sent,
+            encrypted: None,
+        };
+        if let Some((sender, body)) = self.edits.remove(&message.id)
+            && sender == message.sender
+        {
+            message.body = body;
+            message.edited = true;
+        }
+        Some(message)
+    }
+
+    fn append(&mut self, message: Message) {
+        let known = self.messages.iter_mut().find(|m| {
+            m.id == message.id || m.transaction.is_some() && m.transaction == message.transaction
+        });
+        match known {
+            Some(known) => *known = message,
+            None => {
+                // What is still being sent stays at the end.
+                let sent = self
+                    .messages
+                    .iter()
+                    .rposition(|m| m.state == SendState::Sent);
+                self.messages.insert(sent.map_or(0, |i| i + 1), message);
+            }
+        }
+    }
+
+    /// Keep the original of a message that could not be decrypted.
+    pub fn keep_encrypted(&mut self, event_id: &str, original: String) {
+        if let Some(message) = self.messages.iter_mut().find(|m| m.id == event_id) {
+            message.encrypted = Some(original);
+        }
+    }
+
+    /// Messages that wait for a key: event ID and original.
+    pub fn undecrypted(&self) -> Vec<(String, String)> {
+        let waiting = self
+            .messages
+            .iter()
+            .filter_map(|m| Some((m, m.encrypted.as_ref()?)));
+        waiting
+            .map(|(m, original)| (m.id.clone(), original.clone()))
+            .collect()
+    }
+
+    /// The key arrived.
+    pub fn decrypted(&mut self, event_id: &str, event: &Event) {
+        let Some(at) = self.messages.iter().position(|m| m.id == event_id) else {
+            return;
+        };
+        match self.read(event) {
+            Some(message) => self.messages[at] = message,
+            // It was an edit or a reaction.
+            None => self.messages.retain(|m| m.id != event_id),
+        }
+    }
+
+    /// Show our own message before the server has it.
+    pub fn sending(&mut self, transaction: &str, sender: &str, time: u64, text: &str) {
+        self.messages.push(Message {
+            id: String::new(),
+            transaction: Some(transaction.into()),
+            sender: sender.into(),
+            time,
+            body: Body::Text(text.into()),
+            edited: false,
+            state: SendState::Sending,
+            encrypted: None,
+        });
+    }
+
+    /// The result of sending: the event ID, or `None` if it failed.
+    pub fn sent(&mut self, transaction: &str, event_id: Option<&str>) {
+        let ours = |m: &Message| m.transaction.as_deref() == Some(transaction);
+        let Some(message) = self.messages.iter_mut().find(|m| ours(m)) else {
+            return;
+        };
+        match event_id {
+            // The sync can be faster than the answer.
+            Some(_) if message.state == SendState::Sent => {}
+            Some(id) => {
+                message.id = id.into();
+                message.state = SendState::Sent;
+            }
+            None => message.state = SendState::Failed,
+        }
+    }
+
+    /// Send a failed message again: its text. The transaction stays the same, so
+    /// that the server drops the second one if the first had arrived after all.
+    pub fn retry(&mut self, transaction: &str) -> Option<String> {
+        let message = self.messages.iter_mut().find(|m| {
+            m.state == SendState::Failed && m.transaction.as_deref() == Some(transaction)
+        })?;
+        let Body::Text(text) = &message.body else {
+            return None;
+        };
+        message.state = SendState::Sending;
+        Some(text.clone())
+    }
+}
+
+/// The message that an event replaces, and the new content.
+fn edit_of(event: &Event) -> Option<(&str, &Value)> {
+    let relation = event.content.get("m.relates_to")?;
+    if relation.get("rel_type")?.as_str()? != "m.replace" {
+        return None;
+    }
+    let target = relation.get("event_id")?.as_str()?;
+    Some((target, event.content.get("m.new_content")?))
+}
+
+fn read_body(content: &Value) -> Option<Body> {
+    let kind = content.get("msgtype")?.as_str()?;
+    let text = content.get("body")?.as_str()?.to_string();
+    Some(match kind {
+        "m.text" => Body::Text(without_quote(content, text)),
+        "m.emote" => Body::Emote(text),
+        "m.notice" => Body::Notice(text),
+        _ => Body::Attachment {
+            kind: kind.into(),
+            name: text,
+        },
+    })
+}
+
+/// Older clients put the message they reply to in front, as lines with "> ".
+fn without_quote(content: &Value, text: String) -> String {
+    let is_reply = content.pointer("/m.relates_to/m.in_reply_to").is_some();
+    if !is_reply || !text.starts_with("> ") {
+        return text;
+    }
+    let lines = text.lines().skip_while(|line| line.starts_with('>'));
+    let rest: Vec<&str> = lines.collect();
+    let rest = rest.join("\n").trim_start().to_string();
+    if rest.is_empty() { text } else { rest }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn event(value: Value) -> Event {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn text(id: &str, sender: &str, body: &str) -> Event {
+        event(json!({
+            "type": "m.room.message", "event_id": id, "sender": sender,
+            "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": body},
+        }))
+    }
+
+    fn edit(id: &str, sender: &str, target: &str, body: &str) -> Event {
+        event(json!({
+            "type": "m.room.message", "event_id": id, "sender": sender,
+            "content": {
+                "msgtype": "m.text", "body": format!("* {body}"),
+                "m.new_content": {"msgtype": "m.text", "body": body},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": target},
+            },
+        }))
+    }
+
+    fn member(user: &str, membership: &str, name: Option<&str>) -> Event {
+        event(json!({
+            "type": "m.room.member", "state_key": user, "sender": user,
+            "content": {"membership": membership, "displayname": name},
+        }))
+    }
+
+    fn bodies(room: &Room) -> Vec<String> {
+        let texts = room.messages().iter().map(|m| match &m.body {
+            Body::Text(text) => text.clone(),
+            other => format!("{other:?}"),
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn a_room_without_a_name_is_called_after_its_people() {
+        let mut room = Room::default();
+        assert_eq!(room.display_name("@me:x"), None);
+        room.set_state(&member("@me:x", "join", Some("Me")));
+        room.set_state(&member("@anna:x", "join", Some("Anna")));
+        room.set_state(&member("@ben:x", "invite", None));
+        room.set_state(&member("@gone:x", "leave", Some("Gone")));
+        assert_eq!(room.display_name("@me:x").unwrap(), "Anna, @ben:x");
+        room.set_state(&event(json!({
+            "type": "m.room.name", "state_key": "", "content": {"name": "Team"},
+        })));
+        assert_eq!(room.display_name("@me:x").unwrap(), "Team");
+    }
+
+    #[test]
+    fn keys_go_to_members_and_invited_people() {
+        let mut room = Room::default();
+        for (user, membership) in [("@a:x", "join"), ("@b:x", "invite"), ("@c:x", "ban")] {
+            room.set_state(&member(user, membership, None));
+        }
+        assert_eq!(room.recipients().collect::<Vec<_>>(), ["@a:x", "@b:x"]);
+        room.history_visibility = Some("joined".into());
+        assert_eq!(room.recipients().collect::<Vec<_>>(), ["@a:x"]);
+    }
+
+    #[test]
+    fn encryption_cannot_be_switched_off() {
+        let mut room = Room::default();
+        let state = |content| {
+            event(json!({
+                "type": "m.room.encryption", "state_key": "", "content": content,
+            }))
+        };
+        room.set_state(&state(json!({"algorithm": "m.megolm.v1.aes-sha2"})));
+        room.set_state(&state(json!({})));
+        assert!(room.encryption.is_some());
+    }
+
+    #[test]
+    fn only_the_author_can_edit() {
+        let mut room = Room::default();
+        room.add_new(&text("$1", "@a:x", "helo"));
+        room.add_new(&edit("$2", "@b:x", "$1", "hacked"));
+        assert_eq!(bodies(&room), ["helo"]);
+        room.add_new(&edit("$3", "@a:x", "$1", "hello"));
+        assert_eq!(bodies(&room), ["hello"]);
+        assert!(room.messages()[0].edited);
+    }
+
+    #[test]
+    fn an_edit_finds_its_message_when_that_is_loaded_later() {
+        let mut room = Room::default();
+        room.add_new(&edit("$9", "@a:x", "$1", "second version"));
+        room.add_older(&edit("$8", "@a:x", "$1", "first version"));
+        room.add_older(&text("$1", "@a:x", "original"));
+        assert_eq!(bodies(&room), ["second version"]);
+    }
+
+    #[test]
+    fn redacted_messages_disappear() {
+        let mut room = Room::default();
+        room.add_new(&text("$1", "@a:x", "one"));
+        room.add_new(&text("$2", "@a:x", "two"));
+        // Old and new form of the event.
+        room.add_new(&event(json!({"type": "m.room.redaction", "redacts": "$1"})));
+        assert_eq!(bodies(&room), ["two"]);
+        room.add_new(&event(
+            json!({"type": "m.room.redaction", "content": {"redacts": "$2"}}),
+        ));
+        assert!(room.messages().is_empty());
+    }
+
+    #[test]
+    fn our_own_message_appears_once() {
+        let echo = |id: &str| {
+            let mut event = text(id, "@me:x", "hi");
+            event.unsigned.transaction_id = Some("t1".into());
+            event
+        };
+        // The answer first, then the sync; and the other way round.
+        for sync_first in [false, true] {
+            let mut room = Room::default();
+            room.sending("t1", "@me:x", 5, "hi");
+            assert_eq!(room.messages()[0].state, SendState::Sending);
+            if sync_first {
+                room.add_new(&echo("$1"));
+                room.sent("t1", Some("$1"));
+            } else {
+                room.sent("t1", Some("$1"));
+                room.add_new(&echo("$1"));
+            }
+            assert_eq!(bodies(&room), ["hi"]);
+            assert_eq!(room.messages()[0].id, "$1");
+            assert_eq!(room.messages()[0].state, SendState::Sent);
+        }
+    }
+
+    #[test]
+    fn unsent_messages_stay_at_the_end_and_survive_a_gap() {
+        let mut room = Room::default();
+        room.add_new(&text("$1", "@a:x", "one"));
+        room.sending("t1", "@me:x", 5, "mine");
+        room.add_new(&text("$2", "@a:x", "two"));
+        assert_eq!(bodies(&room), ["one", "two", "mine"]);
+        room.sent("t1", None);
+        room.start_over();
+        assert_eq!(bodies(&room), ["mine"]);
+        assert_eq!(room.retry("t1").as_deref(), Some("mine"));
+        assert_eq!(room.messages()[0].state, SendState::Sending);
+        // It is on its way: a second tap does not send it twice.
+        assert_eq!(room.retry("t1"), None);
+    }
+
+    #[test]
+    fn a_late_key_makes_the_message_readable_in_its_place() {
+        let mut room = Room::default();
+        let encrypted = event(json!({
+            "type": "m.room.encrypted", "event_id": "$1", "sender": "@a:x",
+            "content": {"ciphertext": "xyz"},
+        }));
+        room.add_new(&encrypted);
+        room.keep_encrypted("$1", "original".into());
+        room.add_new(&text("$2", "@a:x", "after"));
+        assert_eq!(bodies(&room), ["Undecryptable", "after"]);
+        assert_eq!(
+            room.undecrypted(),
+            [("$1".to_string(), "original".to_string())]
+        );
+        room.decrypted("$1", &text("$1", "@a:x", "secret"));
+        assert_eq!(bodies(&room), ["secret", "after"]);
+        assert!(room.undecrypted().is_empty());
+    }
+
+    #[test]
+    fn replies_lose_the_quote() {
+        let mut room = Room::default();
+        let mut reply = text("$1", "@a:x", "> <@b:x> question\n> more\n\nanswer\n> kept");
+        reply.content["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$0"}});
+        room.add_new(&reply);
+        room.add_new(&text("$2", "@a:x", "> no reply"));
+        assert_eq!(bodies(&room), ["answer\n> kept", "> no reply"]);
+    }
+
+    #[test]
+    fn strange_events_are_ignored() {
+        let mut room = Room::default();
+        for content in [json!({}), json!([1]), json!({"msgtype": 5}), json!("text")] {
+            room.add_new(&event(
+                json!({"type": "m.room.message", "content": content}),
+            ));
+            room.set_state(&event(json!({"type": "m.room.member", "content": content})));
+        }
+        assert!(room.messages().is_empty() && room.members.is_empty());
+    }
+}

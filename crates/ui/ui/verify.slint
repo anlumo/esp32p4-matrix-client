@@ -1,0 +1,344 @@
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, IconButton, Icons, Field, Busy } from "widgets.slint";
+import { Keyboard } from "keyboard.slint";
+import { Nav, Page } from "login.slint";
+
+// Whether other devices trust this one.
+export enum TrustLevel { unknown, no-identity, unverified, verified }
+
+export enum VerifyStep { choose, key, opening, asked, waiting, compare, done, stopped }
+
+export struct Picture {
+    emoji: string,
+    name: string,
+}
+
+export global Verify {
+    in property <TrustLevel> trust;
+    in property <bool> backup;
+    in-out property <VerifyStep> step;
+    in property <[Picture]> pictures;
+    // The user has said that the pictures are the same.
+    in-out property <bool> agreed;
+    in-out property <string> error;
+    // The recovery key; stays when it had a typing mistake.
+    in-out property <string> key;
+
+    // Open the page for the first time or again.
+    callback open();
+    callback ask-device();
+    callback accept();
+    callback finish(same: bool);
+    callback recover(key: string);
+    // Leave the page; stops what is running.
+    callback close();
+}
+
+component Info inherits VerticalLayout {
+    in property <string> title;
+    in property <color> title-color: Theme.text;
+    in property <string> detail;
+    in property <bool> busy;
+    alignment: center;
+    spacing: 28px;
+    padding: 60px;
+    Text {
+        text: root.title;
+        font-size: Theme.large;
+        color: root.title-color;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.detail != "": Text {
+        text: root.detail;
+        font-size: Theme.body;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.busy: Busy { }
+    @children
+}
+
+export component VerifyView inherits Rectangle {
+    background: Theme.bg;
+
+    // --- Heading ---
+    Text {
+        x: Theme.margin;
+        y: 0;
+        height: 84px;
+        text: Verify.step == VerifyStep.key ? "Wiederherstellungsschlüssel" : "Gerät bestätigen";
+        font-size: Theme.large;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    IconButton {
+        x: parent.width - self.width - Theme.margin;
+        y: 12px;
+        commands: Icons.close;
+        face: Theme.raised;
+        clicked => {
+            if (Verify.step == VerifyStep.key) { Verify.step = VerifyStep.choose; }
+            else { Verify.close(); }
+        }
+    }
+
+    Rectangle {
+        y: 84px;
+        height: parent.height - 84px;
+
+        if Verify.step == VerifyStep.choose: Info {
+            title: "Wie möchtest du dieses Gerät bestätigen?";
+            detail: "Danach vertrauen ihm deine anderen Geräte und deine Kontakte, und ältere verschlüsselte Nachrichten werden lesbar.";
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Mit einem anderen Gerät";
+                    kind: ButtonKind.primary;
+                    clicked => { Verify.ask-device(); }
+                }
+                Button {
+                    text: "Mit dem Wiederherstellungsschlüssel";
+                    clicked => { Verify.error = ""; Verify.step = VerifyStep.key; }
+                }
+            }
+        }
+
+        if Verify.step == VerifyStep.key: Rectangle {
+            input := Field {
+                x: Theme.margin;
+                y: 10px;
+                width: parent.width - 2 * Theme.margin;
+                placeholder: "Schlüssel oder Passphrase, Leerzeichen sind egal";
+                text <=> Verify.key;
+                edited => { Verify.error = ""; }
+                accepted => { if (self.text != "") { Verify.recover(self.text); } }
+            }
+            Text {
+                x: Theme.margin;
+                y: 84px;
+                width: parent.width - 2 * Theme.margin;
+                text: Verify.error != "" ? Verify.error : "Den Schlüssel hast du bekommen, als du die Verschlüsselung in Element eingerichtet hast.";
+                font-size: Theme.body;
+                color: Verify.error != "" ? Theme.warning : Theme.muted;
+                wrap: word-wrap;
+            }
+            Keyboard {
+                y: parent.height - self.height;
+                action: "Weiter";
+            }
+            init => { input.take-focus(); }
+        }
+
+        if Verify.step == VerifyStep.opening: Info {
+            title: "Schlüssel wird geprüft…";
+            busy: true;
+        }
+
+        if Verify.step == VerifyStep.asked: Info {
+            title: "Ein anderes Gerät möchte sich mit diesem bestätigen";
+            detail: "Nimm nur an, wenn du das gerade selbst gestartet hast.";
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Annehmen";
+                    kind: ButtonKind.primary;
+                    clicked => { Verify.accept(); }
+                }
+                Button { text: "Ablehnen"; clicked => { Verify.close(); } }
+            }
+        }
+
+        if Verify.step == VerifyStep.waiting: Info {
+            title: "Warte auf das andere Gerät…";
+            detail: Verify.agreed ? "Bestätige dort ebenfalls, dass die Bilder gleich sind."
+                : "Öffne Element auf deinem Handy oder Computer und nimm dort die Anfrage an.";
+            busy: true;
+            HorizontalLayout {
+                alignment: center;
+                Button { text: "Abbrechen"; clicked => { Verify.close(); } }
+            }
+        }
+
+        if Verify.step == VerifyStep.compare: VerticalLayout {
+            alignment: center;
+            spacing: 44px;
+            Text {
+                text: "Zeigt das andere Gerät dieselben Bilder in derselben Reihenfolge?";
+                font-size: Theme.title;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                padding-left: Theme.margin;
+                padding-right: Theme.margin;
+                spacing: 12px;
+                for picture in Verify.pictures: Rectangle {
+                    height: 130px;
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    background: Theme.raised;
+                    border-radius: Theme.radius;
+                    Text {
+                        y: 26px;
+                        text: picture.emoji;
+                        font-size: Theme.large;
+                        color: Theme.text;
+                    }
+                    Text {
+                        y: 82px;
+                        width: parent.width - 6px;
+                        text: picture.name;
+                        font-size: Theme.small;
+                        color: Theme.muted;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Ja, alles gleich";
+                    kind: ButtonKind.primary;
+                    clicked => { Verify.agreed = true; Verify.step = VerifyStep.waiting; Verify.finish(true); }
+                }
+                Button {
+                    text: "Nein";
+                    kind: ButtonKind.danger;
+                    clicked => { Verify.finish(false); }
+                }
+            }
+        }
+
+        if Verify.step == VerifyStep.done: Info {
+            title: "Dieses Gerät ist bestätigt";
+            title-color: Theme.accent;
+            detail: Verify.backup ? "Ältere Nachrichten werden nach und nach lesbar." : "";
+            HorizontalLayout {
+                alignment: center;
+                Button {
+                    text: "Fertig";
+                    kind: ButtonKind.primary;
+                    clicked => { Verify.close(); }
+                }
+            }
+        }
+
+        if Verify.step == VerifyStep.stopped: Info {
+            title: "Die Bestätigung wurde abgebrochen";
+            title-color: Theme.warning;
+            detail: "Das Gerät ist nicht bestätigt.";
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Noch einmal";
+                    kind: ButtonKind.primary;
+                    clicked => { Verify.open(); }
+                }
+                Button { text: "Schließen"; clicked => { Verify.close(); } }
+            }
+        }
+    }
+}
+
+// --- A new chat ---
+
+export struct Person {
+    user: string,
+    name: string,
+}
+
+export global People {
+    in property <[Person]> found;
+    in-out property <bool> busy;
+    // Nobody was found, or why it did not work.
+    in-out property <string> hint;
+    callback open();
+    callback search(text: string);
+    callback start(user: string);
+}
+
+export component PeopleView inherits Rectangle {
+    background: Theme.bg;
+    Text {
+        x: Theme.margin;
+        y: 0;
+        height: 84px;
+        text: "Neuer Chat";
+        font-size: Theme.large;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    IconButton {
+        x: parent.width - self.width - Theme.margin;
+        y: 12px;
+        commands: Icons.close;
+        face: Theme.raised;
+        clicked => { Nav.page = Page.chats; }
+    }
+    input := Field {
+        x: Theme.margin;
+        y: 90px;
+        width: parent.width - 2 * Theme.margin;
+        placeholder: "Name oder @name:server";
+        accepted => {
+            if (self.text != "") { People.busy = true; People.search(self.text); }
+        }
+    }
+    if People.busy: Busy {
+        y: 220px;
+        height: 20px;
+        width: parent.width;
+    }
+    if !People.busy && People.hint != "": Text {
+        x: Theme.margin;
+        y: 168px;
+        width: parent.width - 2 * Theme.margin;
+        text: People.hint;
+        font-size: Theme.body;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+    if !People.busy: VerticalLayout {
+        y: 158px;
+        height: self.preferred-height;
+        // Three fit above the keyboard; a longer name finds fewer people.
+        for person[i] in People.found: Rectangle {
+            height: i < 3 ? 80px : 0px;
+            visible: i < 3;
+            background: touch.pressed ? Theme.raised : transparent;
+            touch := TouchArea {
+                clicked => { People.busy = true; People.start(person.user); }
+            }
+            Text {
+                x: Theme.margin;
+                y: 12px;
+                width: parent.width - 2 * Theme.margin;
+                text: person.name;
+                font-size: Theme.title;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: Theme.margin;
+                y: 46px;
+                width: parent.width - 2 * Theme.margin;
+                text: person.user;
+                font-size: Theme.small;
+                color: Theme.muted;
+                overflow: elide;
+            }
+        }
+    }
+    Keyboard {
+        y: parent.height - self.height;
+        action: "Suchen";
+    }
+    init => { input.take-focus(); }
+}

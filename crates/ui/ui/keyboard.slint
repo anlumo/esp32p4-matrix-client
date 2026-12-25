@@ -1,0 +1,170 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "widgets.slint";
+
+// On-screen keyboard in the German layout. It reports the typed text; the host
+// turns it into key events for the focused input.
+export global KeyboardInput {
+    // A key is held: not a long press on the page.
+    in-out property <bool> pressed;
+    callback key(string);
+    callback backspace();
+    callback accept();
+}
+
+component Key inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <float> units: 1;
+    in property <color> face: Theme.raised;
+    in property <color> label-color: Theme.text;
+    in property <bool> repeats;
+    callback hit();
+
+    horizontal-stretch: units;
+    preferred-width: 0px;
+    min-width: 0px;
+
+    // The touch area has no gap to its neighbours, the drawn key has.
+    Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-radius: 8px;
+        background: touch.pressed ? Theme.raised-pressed : root.face;
+        if root.icon == "": Text {
+            text: root.label;
+            font-size: Theme.title;
+            color: root.label-color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        if root.icon != "": Icon {
+            commands: root.icon;
+            color: root.label-color;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    touch := TouchArea {
+        pointer-event(e) => {
+            KeyboardInput.pressed = e.kind == PointerEventKind.down;
+            if (e.kind == PointerEventKind.down) { root.hit(); }
+        }
+    }
+    // Holding the key repeats it.
+    if root.repeats && touch.pressed: Rectangle {
+        property <int> n;
+        width: 0px;
+        Timer {
+            interval: 90ms;
+            running: true;
+            triggered => { parent.n += 1; if (parent.n > 5) { root.hit(); } }
+        }
+    }
+}
+
+export component Keyboard inherits Rectangle {
+    in property <string> action: "OK";
+    in property <bool> action-enabled: true;
+    in property <length> row-height: 76px;
+    // 0 letters, 1 digits and punctuation, 2 the rest of ASCII
+    property <int> page;
+    property <bool> shift;
+    public function reset() { page = 0; shift = false; }
+
+    property <[string]> r1: page == 1 ? ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+        : page == 2 ? ["[", "]", "{", "}", "<", ">", "\\", "|", "~", "`"]
+        : shift ? ["Q", "W", "E", "R", "T", "Z", "U", "I", "O", "P", "Ü"]
+        : ["q", "w", "e", "r", "t", "z", "u", "i", "o", "p", "ü"];
+    property <[string]> r2: page == 1 ? ["-", "_", ".", ",", ":", ";", "!", "?", "'", "\""]
+        : page == 2 ? ["^", "°", "€", "§", "£", "«", "»", "–", "…", "•"]
+        : shift ? ["A", "S", "D", "F", "G", "H", "J", "K", "L", "Ö", "Ä"]
+        : ["a", "s", "d", "f", "g", "h", "j", "k", "l", "ö", "ä"];
+    property <[string]> r3: page == 1 ? ["@", "#", "$", "%", "&", "*", "(", ")", "+", "=", "/"]
+        : page == 2 ? ["😀", "😂", "😉", "😍", "😢", "👍", "👎", "🎉", "❤", "🙏"]
+        : shift ? ["Y", "X", "C", "V", "B", "N", "M", "ß"]
+        : ["y", "x", "c", "v", "b", "n", "m", "ß"];
+
+    background: Theme.bg;
+    height: 4 * row-height + 12px;
+
+    // Swallow touches between the keys.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 6px;
+        for row[i] in [r1, r2]: HorizontalLayout {
+            height: root.row-height;
+            for c in row: Key {
+                label: c;
+                hit => { root.type(c); }
+            }
+        }
+        HorizontalLayout {
+            height: root.row-height;
+            if root.page == 0: Key {
+                units: 1.5;
+                icon: Icons.shift;
+                face: root.shift ? Theme.accent-pressed : Theme.panel;
+                hit => { root.shift = !root.shift; }
+            }
+            for c in root.r3: Key {
+                label: c;
+                hit => { root.type(c); }
+            }
+            if root.page == 0: Key {
+                units: 1.5;
+                icon: Icons.backspace;
+                face: Theme.panel;
+                repeats: true;
+                hit => { KeyboardInput.backspace(); }
+            }
+        }
+        HorizontalLayout {
+            height: root.row-height;
+            Key {
+                units: 1.6;
+                label: root.page == 0 ? "123" : "ABC";
+                face: Theme.panel;
+                hit => { root.shift = false; root.page = root.page == 0 ? 1 : 0; }
+            }
+            Key {
+                units: 1.6;
+                label: root.page == 2 ? "123" : root.page == 1 ? "[ ] { } ☺" : ".";
+                face: root.page == 0 ? Theme.raised : Theme.panel;
+                hit => {
+                    if (root.page == 0) { root.type("."); }
+                    else { root.page = root.page == 2 ? 1 : 2; }
+                }
+            }
+            Key {
+                units: 4.4;
+                label: "Leerzeichen";
+                label-color: Theme.muted;
+                hit => { root.type(" "); }
+            }
+            if root.page != 0: Key {
+                units: 1.4;
+                icon: Icons.backspace;
+                face: Theme.panel;
+                repeats: true;
+                hit => { KeyboardInput.backspace(); }
+            }
+            Key {
+                units: 2;
+                label: root.action;
+                face: root.action-enabled ? Theme.accent-pressed : Theme.panel;
+                label-color: root.action-enabled ? Theme.text : Theme.muted;
+                hit => { if (root.action-enabled) { KeyboardInput.accept(); } }
+            }
+        }
+    }
+
+    function type(c: string) {
+        KeyboardInput.key(c);
+        // Shift is for one letter.
+        if (page == 0) { shift = false; }
+    }
+}

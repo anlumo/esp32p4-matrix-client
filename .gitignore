@@ -1,0 +1,5 @@
+/target
+/crates/target
+/.embuild
+/testserver/data
+__pycache__/

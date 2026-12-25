@@ -1,0 +1,131 @@
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Field, Busy } from "widgets.slint";
+import { Keyboard } from "keyboard.slint";
+
+export enum Page { wifi, login, chats, verify, people }
+
+export global Nav {
+    in-out property <Page> page: Page.wifi;
+    // Open the WiFi setup from another page.
+    callback show-wifi();
+}
+
+export global Login {
+    // Both stay when the password was wrong.
+    in-out property <string> server;
+    in-out property <string> user;
+    in-out property <bool> busy;
+    in-out property <string> error;
+    callback login(server: string, user: string, password: string);
+}
+
+export component LoginView inherits Rectangle {
+    background: Theme.bg;
+
+    function submit() {
+        if (user.text == "") {
+            Login.error = "Bitte den Benutzernamen eingeben";
+            user.take-focus();
+        } else if (password.text == "") {
+            Login.error = "Bitte das Passwort eingeben";
+            password.take-focus();
+        } else {
+            Login.error = "";
+            Login.busy = true;
+            Login.login(server.text, user.text, password.text);
+        }
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 0;
+        height: 76px;
+        text: "Bei Matrix anmelden";
+        font-size: Theme.large;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    Button {
+        x: parent.width - self.width - Theme.margin;
+        y: 10px;
+        height: 56px;
+        width: 100px;
+        text: "WLAN";
+        clicked => { Nav.show-wifi(); }
+    }
+
+    server := Field {
+        x: Theme.margin;
+        y: 80px;
+        width: parent.width - 2 * Theme.margin;
+        placeholder: "Server, zum Beispiel matrix.example.org";
+        text <=> Login.server;
+        edited => { Login.error = ""; }
+        accepted => { user.take-focus(); }
+    }
+    user := Field {
+        x: Theme.margin;
+        y: 150px;
+        width: parent.width - 2 * Theme.margin;
+        placeholder: "Benutzername";
+        text <=> Login.user;
+        edited => { Login.error = ""; }
+        accepted => { password.take-focus(); }
+    }
+    password := Field {
+        x: Theme.margin;
+        y: 220px;
+        width: parent.width - 2 * Theme.margin;
+        placeholder: "Passwort";
+        secret: true;
+        can-reveal: true;
+        edited => { Login.error = ""; }
+        accepted => { root.submit(); }
+    }
+    Text {
+        x: Theme.margin;
+        y: 290px;
+        width: parent.width - 2 * Theme.margin - 220px;
+        height: 100px;
+        text: Login.error;
+        font-size: Theme.body;
+        color: Theme.warning;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    Button {
+        x: parent.width - self.width - Theme.margin;
+        y: 312px;
+        height: 56px;
+        width: 200px;
+        text: "Anmelden";
+        kind: ButtonKind.primary;
+        clicked => { root.submit(); }
+    }
+    Keyboard {
+        y: parent.height - self.height;
+        action: password.has-focus ? "Anmelden" : "Weiter";
+    }
+
+    if Login.busy: Rectangle {
+        background: Theme.bg;
+        // Nothing below may be touched meanwhile.
+        TouchArea { }
+        VerticalLayout {
+            alignment: center;
+            spacing: 28px;
+            Text {
+                text: "Anmelden…";
+                font-size: Theme.large;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            Busy { }
+        }
+    }
+
+    init => {
+        if (server.text == "") { server.take-focus(); }
+        else { password.take-focus(); }
+    }
+}

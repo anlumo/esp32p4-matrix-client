@@ -1,0 +1,117 @@
+//! A client on the command line, to test against other clients. Reads commands
+//! from standard input and prints what changes.
+//!
+//!   cargo run -p p4m-client --features pc --example shell -- <user> <password>
+//!
+//! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
+//! show <n>, chat <user>, trust, logout
+
+use std::io::BufRead;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use p4m_client::api::Result;
+use p4m_client::client::Client;
+use p4m_client::trust::Verification;
+use p4m_core::kv::{Kv, MemoryFlash};
+use p4m_core::sas::PICTURES;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let (user, password) = (args.next().unwrap(), args.next().unwrap());
+    let env = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver/data/env");
+    let env = std::fs::read_to_string(env).unwrap();
+    let host = env.lines().find_map(|l| l.strip_prefix("HOST_IP="));
+    let client = Client::login(
+        p4m_client::pc::http(),
+        Arc::new(Kv::open(Box::new(MemoryFlash::new(8 << 20))).unwrap()),
+        &format!("http://{}:18008", host.unwrap()),
+        &user,
+        &password,
+        "p4m shell",
+    );
+    let client = Arc::new(client.unwrap());
+    println!("logged in as {}, {}", client.user(), client.device());
+
+    let syncing = client.clone();
+    std::thread::spawn(move || follow(&syncing));
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        if let Err(e) = run(&client, command, rest) {
+            println!("error: {e}");
+        }
+        if command == "logout" {
+            return;
+        }
+    }
+}
+
+fn follow(client: &Client) {
+    let mut verification = None;
+    let mut trust = None;
+    loop {
+        if let Err(e) = client.sync(Duration::from_secs(20)) {
+            println!("sync: {e}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let keys = client.fetch_missing_keys();
+        if let Err(e) = keys.and_then(|_| client.back_up_keys()) {
+            println!("backup: {e}");
+        }
+        let now = client.verification();
+        if now != verification {
+            println!("verification: {now:?}");
+            if let Some(Verification::Compare(numbers)) = &now {
+                let names = numbers.map(|n| PICTURES[usize::from(n)].0);
+                println!("pictures: {}", names.join(" "));
+            }
+            verification = now;
+        }
+        let now = Some((client.trust().ok(), client.has_backup()));
+        if now != trust {
+            println!("trust and backup: {now:?}");
+            trust = now;
+        }
+    }
+}
+
+fn run(client: &Client, command: &str, rest: &str) -> Result<()> {
+    let rooms = client.rooms();
+    let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
+    let room = number.parse().ok().and_then(|n: usize| rooms.get(n));
+    match (command, room) {
+        ("verify", _) => client.request_verification()?,
+        ("accept", _) => client.accept_verification()?,
+        ("same", _) => client.finish_verification(true)?,
+        ("different", _) => client.finish_verification(false)?,
+        ("recover", _) => client.recover(rest)?,
+        ("chat", _) => {
+            let user = ruma::UserId::parse(rest).unwrap();
+            println!("{}", client.start_chat(&user)?);
+        }
+        ("rooms", _) => {
+            for (i, room) in rooms.iter().enumerate() {
+                println!(
+                    "{i}: {:?} invited: {}, {}",
+                    room.name, room.invited, room.id
+                );
+            }
+        }
+        ("join", Some(room)) => client.join(&room.id)?,
+        ("send", Some(room)) => client.send_text(&room.id, text)?,
+        ("show", Some(room)) => {
+            client.load_older(&room.id)?;
+            client.with_room(&room.id, |room| {
+                for message in room.messages() {
+                    println!("{}: {:?}", message.sender, message.body);
+                }
+            });
+        }
+        ("logout", _) => client.logout()?,
+        _ => println!("unknown command"),
+    }
+    println!("ok {command}");
+    Ok(())
+}

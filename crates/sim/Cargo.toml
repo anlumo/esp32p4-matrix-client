@@ -1,0 +1,15 @@
+[package]
+name = "p4m-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Renders the screens on the PC, with the renderer the board uses"
+
+[dependencies]
+p4m-ui = { path = "../ui" }
+png = "0.18"
+
+[dev-dependencies]
+p4m-app = { path = "../app" }
+p4m-client = { path = "../client", features = ["pc"] }
+p4m-core = { path = "../core" }
+ruma = { version = "0.18.0", features = ["client-api-c"] }

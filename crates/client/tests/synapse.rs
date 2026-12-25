@@ -1,0 +1,384 @@
+//! Two clients talk to each other over the local test server.
+//!
+//!   ../testserver/up.sh
+//!   cargo test -p p4m-client --features pc --test synapse -- --ignored
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use p4m_client::api::Error;
+use p4m_client::client::Client;
+use p4m_client::pc::http;
+use p4m_client::room::{Body, SendState};
+use p4m_client::trust::{Trust, Verification};
+use p4m_core::kv::{Kv, MemoryFlash};
+use ruma::api::client::membership::invite_user;
+use ruma::api::client::room::create_room;
+use ruma::api::client::state::send_state_event;
+use ruma::events::EmptyStateKey;
+use ruma::events::room::encryption::RoomEncryptionEventContent;
+use ruma::{OwnedRoomId, RoomId};
+
+const NO_WAIT: Duration = Duration::ZERO;
+
+/// Sync until something is the case. The server needs a moment for every change.
+fn sync_until(client: &Client, what: &str, done: impl Fn(&Client) -> bool) {
+    let start = std::time::Instant::now();
+    while !done(client) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+        client.sync(Duration::from_millis(500)).unwrap();
+    }
+}
+
+fn sync_until_texts(client: &Client, room: &RoomId, expected: &[&str]) {
+    sync_until(client, &format!("{expected:?}"), |c| {
+        texts(c, room) == expected
+    });
+}
+
+fn server_data(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver/data");
+    std::fs::read_to_string(path.join(file)).expect("start testserver/up.sh first")
+}
+
+fn server() -> String {
+    let env = server_data("env");
+    let host = env
+        .lines()
+        .find_map(|l| l.strip_prefix("HOST_IP="))
+        .unwrap();
+    format!("http://{host}:18008")
+}
+
+fn store(flash: &MemoryFlash) -> Arc<Kv> {
+    Arc::new(Kv::open(Box::new(flash.clone())).unwrap())
+}
+
+fn login(user: &str) -> (Client, MemoryFlash) {
+    let accounts = server_data("accounts");
+    let mut words = accounts.lines().filter_map(|l| l.split_once(' '));
+    let password = words.find(|(name, _)| *name == user).unwrap().1;
+    login_with(user, password)
+}
+
+/// A new account without an identity; the name is the password too.
+fn new_account(name: &str) -> String {
+    let millis = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let name = format!("{name}{millis}");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver");
+    let register = std::process::Command::new("docker")
+        .current_dir(dir)
+        .args(["compose", "--env-file", "data/env", "exec", "-T", "synapse"])
+        .args(["register_new_matrix_user", "-u", &name, "-p", &name])
+        .args(["--no-admin", "-c", "/data/homeserver.yaml"])
+        .arg("http://localhost:8008")
+        .output()
+        .unwrap();
+    assert!(register.status.success(), "{register:?}");
+    name
+}
+
+fn login_with(user: &str, password: &str) -> (Client, MemoryFlash) {
+    let flash = MemoryFlash::new(8 << 20);
+    let client = Client::login(http(), store(&flash), &server(), user, password, "p4m test");
+    let client = client.unwrap();
+    client.sync(NO_WAIT).unwrap();
+    (client, flash)
+}
+
+/// A room of `host` that `guest` has joined.
+fn room(host: &Client, guest: &Client, encrypted: bool) -> OwnedRoomId {
+    let id = host
+        .api()
+        .call(create_room::v3::Request::new())
+        .unwrap()
+        .room_id;
+    if encrypted {
+        let content = RoomEncryptionEventContent::with_recommended_defaults();
+        let request = send_state_event::v3::Request::new(id.clone(), &EmptyStateKey, &content);
+        host.api().call(request.unwrap()).unwrap();
+    }
+    let guest_id = invite_user::v3::InvitationRecipient::UserId(
+        invite_user::v3::InviteUserId::new(guest.user().to_owned()),
+    );
+    let invitation = invite_user::v3::Request::new(id.clone(), guest_id);
+    host.api().call(invitation).unwrap();
+    sync_until(guest, "invitation", |c| {
+        c.with_room(&id, |r| r.invited) == Some(true)
+    });
+    guest.join(&id).unwrap();
+    sync_until(guest, "joined room", |c| {
+        c.with_room(&id, |r| r.invited) == Some(false)
+    });
+    sync_until(host, "guest", |c| {
+        let user = guest.user().as_str();
+        let joined = c.with_room(&id, |r| {
+            r.encryption.is_some() == encrypted && r.recipients().any(|u| u == user)
+        });
+        joined == Some(true)
+    });
+    id
+}
+
+fn texts(client: &Client, room: &RoomId) -> Vec<String> {
+    let texts = client.with_room(room, |room| {
+        let bodies = room.messages().iter().map(|m| match &m.body {
+            Body::Text(text) => text.clone(),
+            other => format!("{other:?}"),
+        });
+        bodies.collect()
+    });
+    texts.unwrap()
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_wrong_password_is_reported() {
+    let kv = store(&MemoryFlash::new(8 << 20));
+    let result = Client::login(http(), kv.clone(), &server(), "anna", "wrong", "p4m test");
+    match result.err().unwrap() {
+        Error::Server(e) => assert_eq!((e.status, &*e.code), (403, "M_FORBIDDEN")),
+        other => panic!("{other}"),
+    }
+    assert!(!Client::has_session(&kv));
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn an_open_room_works() {
+    let (anna, _) = login("anna");
+    let (ben, _) = login("ben");
+    let id = room(&anna, &ben, false);
+    anna.send_text(&id, "Hallo Ben").unwrap();
+    sync_until_texts(&ben, &id, &["Hallo Ben"]);
+
+    let rooms = ben.rooms();
+    let line = rooms.iter().find(|r| r.id == id).unwrap();
+    assert_eq!((line.unread, line.encrypted), (1, false));
+    // Reading it on one device counts for the other one too.
+    let (phone, _) = login("ben");
+    sync_until_texts(&phone, &id, &["Hallo Ben"]);
+    phone.mark_read(&id).unwrap();
+    assert_eq!(phone.with_room(&id, |r| r.unread), Some(0));
+    sync_until(&ben, "read room", |c| {
+        c.with_room(&id, |r| r.unread) == Some(0)
+    });
+    phone.logout().unwrap();
+
+    ben.leave(&id).unwrap();
+    sync_until(&ben, "end", |c| c.with_room(&id, |_| ()).is_none());
+    anna.logout().unwrap();
+    ben.logout().unwrap();
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn older_messages_can_be_loaded() {
+    let (anna, _) = login("anna");
+    let (ben, flash) = login("ben");
+    let id = room(&anna, &ben, false);
+    let sent: Vec<String> = (0..45).map(|i| format!("message {i}")).collect();
+    for text in &sent {
+        anna.send_text(&id, text).unwrap();
+    }
+    // After a restart only the latest ones are there. The server may repeat its
+    // answer to the first sync after the login; the next sync catches up.
+    drop(ben);
+    let ben = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    sync_until(&ben, "latest message", |c| {
+        c.with_room(&id, |_| ()).is_some() && texts(c, &id).last() == sent.last()
+    });
+    assert!(texts(&ben, &id).len() <= 20);
+    while ben.load_older(&id).unwrap() {}
+    assert_eq!(texts(&ben, &id), sent);
+    anna.logout().unwrap();
+    ben.logout().unwrap();
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn an_encrypted_room_works_and_survives_a_restart() {
+    let (anna, _) = login("anna");
+    let (ben, flash) = login("ben");
+    let id = room(&anna, &ben, true);
+    anna.send_text(&id, "geheim").unwrap();
+    sync_until_texts(&ben, &id, &["geheim"]);
+    ben.send_text(&id, "auch geheim").unwrap();
+    // Our own message is there once, although it came back with the sync.
+    sync_until_texts(&anna, &id, &["geheim", "auch geheim"]);
+    let state = anna.with_room(&id, |r| r.messages()[0].state);
+    assert_eq!(state, Some(SendState::Sent));
+
+    // The server never saw the text.
+    let request = ruma::api::client::message::get_message_events::v3::Request::backward(id.clone());
+    let stored = anna.api().call(request).unwrap().chunk;
+    assert!(!stored.iter().any(|e| e.json().get().contains("geheim")));
+
+    // Everything Ben needs is in his flash.
+    drop(ben);
+    let ben = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    sync_until(&ben, "old messages", |c| {
+        c.with_room(&id, |_| ()).is_some() && texts(c, &id) == ["geheim", "auch geheim"]
+    });
+    anna.send_text(&id, "nach dem Neustart").unwrap();
+    sync_until_texts(&ben, &id, &["geheim", "auch geheim", "nach dem Neustart"]);
+
+    // Logging out leaves nothing behind.
+    ben.logout().unwrap();
+    assert!(Client::restore(http(), store(&flash)).unwrap().is_none());
+    anna.logout().unwrap();
+}
+
+/// An account with a phone that is set up, and a room with a message in it.
+fn account_with_history(name: &str) -> (String, Client, Client, OwnedRoomId) {
+    let user = new_account(name);
+    let (phone, _) = login_with(&user, &user);
+    assert_eq!(phone.trust().unwrap(), Trust::NoIdentity);
+    phone.create_identity().unwrap();
+    assert_eq!(phone.trust().unwrap(), Trust::Verified);
+    let (anna, _) = login("anna");
+    let id = room(&anna, &phone, true);
+    anna.send_text(&id, "aus alter Zeit").unwrap();
+    sync_until_texts(&phone, &id, &["aus alter Zeit"]);
+    (user, phone, anna, id)
+}
+
+fn see_unreadable(client: &Client, id: &RoomId) {
+    sync_until_texts(client, id, &["Undecryptable"]);
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn the_recovery_key_opens_old_messages() {
+    let (user, phone, anna, id) = account_with_history("eva");
+    let key = phone.create_recovery().unwrap();
+    assert!(phone.has_backup());
+
+    let (display, flash) = login_with(&user, &user);
+    see_unreadable(&display, &id);
+    assert_eq!(display.trust().unwrap(), Trust::Unverified);
+    assert!(!display.fetch_missing_keys().unwrap());
+    let wrong = display.recover("EsTc 5rcT").err().unwrap();
+    assert!(matches!(wrong, Error::WrongRecoveryKey), "{wrong}");
+
+    display.recover(&key).unwrap();
+    assert_eq!(display.trust().unwrap(), Trust::Verified);
+    assert!(display.misses_keys());
+    assert!(display.fetch_missing_keys().unwrap());
+    assert_eq!(texts(&display, &id), ["aus alter Zeit"]);
+    assert!(!display.misses_keys());
+
+    // A message only the display was there for gets into the backup.
+    phone.logout().unwrap();
+    anna.sync(NO_WAIT).unwrap();
+    anna.send_text(&id, "neu").unwrap();
+    sync_until_texts(&display, &id, &["aus alter Zeit", "neu"]);
+    display.back_up_keys().unwrap();
+    // All of that is still so after a restart.
+    drop(display);
+    let display = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    display.sync(NO_WAIT).unwrap();
+    assert!(display.has_backup());
+    assert_eq!(display.trust().unwrap(), Trust::Verified);
+
+    let (tablet, _) = login_with(&user, &user);
+    tablet.recover(&key).unwrap();
+    sync_until(&tablet, "rooms", |c| c.with_room(&id, |_| ()).is_some());
+    tablet.fetch_missing_keys().unwrap();
+    assert_eq!(texts(&tablet, &id), ["aus alter Zeit", "neu"]);
+    for client in [&display, &tablet, &anna] {
+        client.logout().unwrap();
+    }
+}
+
+/// Up to the pictures, which have to be the same on both devices.
+fn compare(display: &Client, phone: &Client) {
+    // The phone has to know the new device, or it ignores what that sends.
+    phone.sync(NO_WAIT).unwrap();
+    display.request_verification().unwrap();
+    sync_until(phone, "request", |c| {
+        c.verification() == Some(Verification::Asked)
+    });
+    phone.accept_verification().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        let pictures = (display.verification(), phone.verification());
+        if let (Some(Verification::Compare(a)), Some(Verification::Compare(b))) = &pictures {
+            assert_eq!(a, b);
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "{pictures:?}");
+        display.sync(Duration::from_millis(200)).unwrap();
+        phone.sync(Duration::from_millis(200)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn another_device_verifies_this_one_and_hands_the_keys_over() {
+    let (user, phone, anna, id) = account_with_history("ida");
+    phone.create_recovery().unwrap();
+    let (display, _) = login_with(&user, &user);
+    see_unreadable(&display, &id);
+
+    // Different pictures: nothing is trusted.
+    compare(&display, &phone);
+    display.finish_verification(false).unwrap();
+    assert_eq!(display.verification(), Some(Verification::Stopped));
+    sync_until(&phone, "end", |c| {
+        c.verification() == Some(Verification::Stopped)
+    });
+    assert_eq!(display.trust().unwrap(), Trust::Unverified);
+
+    compare(&display, &phone);
+    display.finish_verification(true).unwrap();
+    phone.finish_verification(true).unwrap();
+    let start = std::time::Instant::now();
+    while !display.has_backup() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no backup key");
+        phone.sync(Duration::from_millis(200)).unwrap();
+        display.sync(Duration::from_millis(200)).unwrap();
+    }
+    assert_eq!(display.verification(), Some(Verification::Done));
+    assert_eq!(phone.verification(), Some(Verification::Done));
+    assert_eq!(display.trust().unwrap(), Trust::Verified);
+    display.close_verification().unwrap();
+    assert_eq!(display.verification(), None);
+    assert!(display.fetch_missing_keys().unwrap());
+    assert_eq!(texts(&display, &id), ["aus alter Zeit"]);
+    for client in [&display, &phone, &anna] {
+        client.logout().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_chat_is_started_once() {
+    let user = new_account("uli");
+    let (uli, _) = login_with(&user, &user);
+    let (anna, _) = login("anna");
+    let id = uli.start_chat(anna.user()).unwrap();
+    sync_until(&uli, "new room", |c| {
+        c.with_room(&id, |r| r.encryption.is_some()) == Some(true)
+    });
+    assert_eq!(uli.start_chat(anna.user()).unwrap(), id);
+    sync_until(&anna, "invitation", |c| {
+        c.with_room(&id, |r| r.invited) == Some(true)
+    });
+    anna.join(&id).unwrap();
+    // People one shares a room with can be found, as soon as the server noticed.
+    let start = std::time::Instant::now();
+    while !uli
+        .search_people("anna")
+        .unwrap()
+        .iter()
+        .any(|(user, _)| user == anna.user())
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "nobody found");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    anna.leave(&id).unwrap();
+    anna.logout().unwrap();
+    uli.logout().unwrap();
+}

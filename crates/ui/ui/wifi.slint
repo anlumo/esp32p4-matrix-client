@@ -1,0 +1,282 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy } from "widgets.slint";
+import { Keyboard, KeyboardInput } from "keyboard.slint";
+
+export enum WifiStep { scan, list, password, connecting, success, failure }
+
+export struct Network {
+    ssid: string,
+    rssi: int,
+    secure: bool,
+}
+
+export global Wifi {
+    in-out property <WifiStep> step: WifiStep.scan;
+    in property <[Network]> networks;
+    // The network being joined.
+    in-out property <string> ssid;
+    in property <string> ip;
+    in-out property <bool> connected;
+    in property <string> error;
+    // Name of the open setup network, empty while it is off.
+    in property <string> setup-ap;
+    // There is something to go back to.
+    in property <bool> can-close;
+
+    callback rescan();
+    callback join(ssid: string, password: string);
+    callback close();
+}
+
+component Bars inherits Rectangle {
+    in property <int> rssi;
+    property <int> lit: rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -80 ? 2 : 1;
+    width: 40px;
+    height: 32px;
+    for i in 4: Rectangle {
+        x: i * 11px;
+        width: 7px;
+        height: 8px + i * 8px;
+        y: parent.height - self.height;
+        background: i < root.lit ? Theme.text : Theme.raised-pressed;
+    }
+}
+
+component Header inherits Rectangle {
+    in property <string> title;
+    in property <bool> closable;
+    callback close();
+    height: 84px;
+    HorizontalLayout {
+        padding-left: Theme.margin;
+        padding-right: Theme.margin;
+        spacing: 16px;
+        Text {
+            text: root.title;
+            font-size: Theme.large;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        @children
+        if root.closable: VerticalLayout {
+            alignment: center;
+            IconButton {
+                commands: Icons.close;
+                face: Theme.raised;
+                clicked => { root.close(); }
+            }
+        }
+    }
+}
+
+component Message inherits VerticalLayout {
+    in property <string> title;
+    in property <color> title-color: Theme.text;
+    in property <string> detail;
+    in property <bool> busy;
+    alignment: center;
+    spacing: 28px;
+    padding: 60px;
+    Text {
+        text: root.title;
+        font-size: Theme.large;
+        color: root.title-color;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.detail != "": Text {
+        text: root.detail;
+        font-size: Theme.body;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.busy: Busy { }
+    @children
+}
+
+export component WifiView inherits Rectangle {
+    background: Theme.bg;
+    // The network behind the password page needs one.
+    property <bool> secure;
+
+    function submit() {
+        if (root.secure && password.text.character-count < 8) {
+            root.hint = "Mindestens 8 Zeichen";
+        } else {
+            Wifi.join(Wifi.ssid, password.text);
+        }
+    }
+    property <string> hint;
+
+    VerticalLayout {
+        Header {
+            title: Wifi.step == WifiStep.scan ? "WLAN einrichten"
+                : Wifi.step == WifiStep.list ? "Netzwerk wählen"
+                : Wifi.step == WifiStep.password ? "Passwort für " + Wifi.ssid
+                : Wifi.step == WifiStep.connecting ? "Verbinden…"
+                : Wifi.step == WifiStep.success ? "Verbunden"
+                : "Verbindung fehlgeschlagen";
+            closable: Wifi.can-close || Wifi.step == WifiStep.password;
+            close => {
+                if (Wifi.step == WifiStep.password) { Wifi.step = WifiStep.list; }
+                else { Wifi.close(); }
+            }
+            if Wifi.step == WifiStep.list: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Neu suchen";
+                    clicked => { Wifi.rescan(); }
+                }
+            }
+        }
+
+        if Wifi.step == WifiStep.scan: Message {
+            title: "Suche nach Netzwerken…";
+            detail: "Bitte warten";
+            busy: true;
+        }
+
+        if Wifi.step == WifiStep.list && Wifi.networks.length == 0: Message {
+            title: "Keine Netzwerke gefunden";
+        }
+        if Wifi.step == WifiStep.list && Wifi.networks.length > 0: ListView {
+            vertical-stretch: 1;
+            for net in Wifi.networks: Rectangle {
+                height: 84px;
+                background: touch.pressed ? Theme.raised : transparent;
+                touch := TouchArea {
+                    clicked => {
+                        Wifi.ssid = net.ssid;
+                        root.secure = net.secure;
+                        root.hint = "";
+                        if (net.secure) {
+                            password.text = "";
+                            keyboard.reset();
+                            Wifi.step = WifiStep.password;
+                            password.take-focus();
+                        } else {
+                            Wifi.join(net.ssid, "");
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: Theme.margin;
+                    padding-right: Theme.margin + 8px;
+                    spacing: 20px;
+                    Text {
+                        text: net.ssid;
+                        font-size: Theme.title;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if !net.secure: Text {
+                        text: "offen";
+                        font-size: Theme.body;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                    }
+                    if net.secure: VerticalLayout {
+                        alignment: center;
+                        Icon { commands: Icons.lock; color: Theme.muted; width: 24px; height: 24px; }
+                    }
+                    Text {
+                        text: net.rssi + " dBm";
+                        font-size: Theme.body;
+                        color: Theme.muted;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        width: 90px;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Bars { rssi: net.rssi; }
+                    }
+                }
+                Rectangle {
+                    x: Theme.margin;
+                    y: parent.height - 1px;
+                    width: parent.width - 2 * Theme.margin;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+        }
+        if Wifi.step == WifiStep.list && Wifi.setup-ap != "": Rectangle {
+            height: 64px;
+            background: Theme.panel;
+            Text {
+                width: parent.width - 2 * Theme.margin;
+                text: "Oder mit dem Handy: WLAN „" + Wifi.setup-ap + "“ verbinden und http://192.168.71.1 öffnen";
+                font-size: Theme.body;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if Wifi.step == WifiStep.connecting: Message {
+            title: "Verbinde mit " + Wifi.ssid;
+            detail: "Das kann einen Moment dauern";
+            busy: true;
+        }
+        if Wifi.step == WifiStep.success: Message {
+            title: "Mit " + Wifi.ssid + " verbunden";
+            title-color: Theme.accent;
+            detail: "IP " + Wifi.ip;
+            HorizontalLayout {
+                alignment: center;
+                Button { text: "Weiter"; kind: ButtonKind.primary; clicked => { Wifi.close(); } }
+            }
+        }
+        if Wifi.step == WifiStep.failure: Message {
+            title: Wifi.error;
+            title-color: Theme.danger;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Erneut versuchen";
+                    kind: ButtonKind.primary;
+                    clicked => {
+                        Wifi.step = WifiStep.password;
+                        password.take-focus();
+                    }
+                }
+                Button { text: "Anderes Netzwerk"; clicked => { Wifi.rescan(); } }
+            }
+        }
+    }
+
+    // Always instantiated, so that a retry finds the typed password again.
+    Rectangle {
+        visible: Wifi.step == WifiStep.password;
+        y: 84px;
+        height: parent.height - 84px;
+        password := Field {
+            x: Theme.margin;
+            y: 20px;
+            width: parent.width - 2 * Theme.margin;
+            placeholder: "Passwort eingeben";
+            secret: false;
+            edited => { root.hint = ""; }
+            accepted => { root.submit(); }
+        }
+        Text {
+            x: Theme.margin;
+            y: 92px;
+            text: root.hint;
+            font-size: Theme.body;
+            color: Theme.warning;
+        }
+        keyboard := Keyboard {
+            y: parent.height - self.height;
+            action: "Verbinden";
+        }
+    }
+}

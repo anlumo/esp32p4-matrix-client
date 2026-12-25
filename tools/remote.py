@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Operate a board that runs a build with the `remote` feature.
+
+  remote.py <ip> shot <file.png>       picture on the glass, as the user sees it
+  remote.py <ip> tap <x> <y>
+  remote.py <ip> drag <x0> <y0> <x1> <y1> [milliseconds]
+  remote.py <ip> type <text>           on the keyboard at the bottom of the screen
+  remote.py <ip> get <url>             fetch it on the board; the result is in its log
+
+Needs Pillow for `shot`.
+"""
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+W, H = 1280, 720
+KEYS = ["qwertzuiopü", "asdfghjklöä", "\1yxcvbnmß\2"]
+SYMBOLS = ["1234567890", "-_.,:;!?'\"", "@#$%&*()+=/"]
+
+
+class Board:
+    def __init__(self, ip):
+        if subprocess.run([Path(__file__).with_name("board.sh"), "check"]).returncode:
+            sys.exit(1)
+        self.s = socket.create_connection((ip, 4211), timeout=20)
+
+    def send(self, line):
+        self.s.sendall(line.encode() + b"\n")
+
+    def tap(self, x, y):
+        self.send(f"tap {int(x)} {int(y)}")
+        time.sleep(0.16)
+
+    def shot(self, path):
+        from PIL import Image
+
+        self.send("shot")
+        data = b""
+        while len(data) < W * H * 2:
+            part = self.s.recv(65536)
+            if not part:
+                sys.exit("the board closed the connection")
+            data += part
+        glass = Image.frombuffer("RGB", (H, W), data, "raw", "BGR;16", 0, 1)
+        glass.transpose(Image.Transpose.ROTATE_270).save(path)
+
+    def drag(self, x0, y0, x1, y1, ms=300):
+        steps = max(2, int(ms) // 15)
+        for i in range(steps + 1):
+            self.send(f"down {x0 + (x1 - x0) * i // steps} {y0 + (y1 - y0) * i // steps}")
+            time.sleep(0.015)
+        self.send("up")
+
+    def type(self, text):
+        # Geometry of crates/ui/ui/keyboard.slint: 4 rows of 76 px, 6 px margin.
+        top, width = H - 316 + 6, W - 12
+        def row(i):
+            return top + 76 * i + 38
+        def key(rows, c):
+            for i, keys in enumerate(rows):
+                if c in keys:
+                    if "\1" in keys:  # wide keys at both ends
+                        unit = width / 11
+                        return 6 + unit * (1.5 + keys.index(c) - 1 + 0.5), row(i)
+                    return 6 + width / len(keys) * (keys.index(c) + 0.5), row(i)
+            return None
+        for c in text:
+            if c == " ":
+                self.tap(720, row(3))
+            elif key(KEYS, c.lower()):
+                if c != c.lower():
+                    self.tap(80, row(2))
+                self.tap(*key(KEYS, c.lower()))
+            elif key(SYMBOLS, c):
+                self.tap(100, row(3))
+                self.tap(*key(SYMBOLS, c))
+                self.tap(100, row(3))
+            else:
+                sys.exit(f"no key for {c!r}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 4:
+        sys.exit(__doc__)
+    board, what, args = Board(sys.argv[1]), sys.argv[2], sys.argv[3:]
+    if what == "get":
+        board.send(f"get {args[0]}")
+    elif what in ("shot", "type"):
+        getattr(board, what)(args[0])
+    else:
+        getattr(board, what)(*map(int, args))
+    time.sleep(0.2)

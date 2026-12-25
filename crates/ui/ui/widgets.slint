@@ -1,0 +1,264 @@
+import { Theme } from "theme.slint";
+
+export enum ButtonKind { normal, primary, danger, flat }
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <ButtonKind> kind: normal;
+    in property <bool> enabled: true;
+    in property <length> font-size: Theme.body;
+    callback clicked();
+
+    min-height: 56px;
+    min-width: max(56px, label.preferred-width + 40px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    background: !enabled ? Theme.panel
+        : kind == ButtonKind.primary ? (touch.pressed ? Theme.accent-pressed : Theme.accent)
+        : kind == ButtonKind.danger ? (touch.pressed ? Theme.danger-pressed : Theme.danger)
+        : kind == ButtonKind.flat && !touch.pressed ? transparent
+        : touch.pressed ? Theme.raised-pressed : Theme.raised;
+
+    label := Text {
+        text: root.text;
+        font-size: root.font-size;
+        color: root.enabled ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Icons are paths on a 24x24 grid.
+export component Icon inherits Path {
+    in property <color> color: Theme.text;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    width: 28px;
+    height: 28px;
+    stroke: color;
+    stroke-width: 2.4px;
+    stroke-line-cap: round;
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> commands;
+    in property <bool> filled;
+    in property <color> face: transparent;
+    in property <color> face-pressed: Theme.raised-pressed;
+    in property <color> tint: Theme.text;
+    in property <length> icon-size: 28px;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 60px;
+    height: 60px;
+    border-radius: min(self.width, self.height) / 2;
+    background: touch.pressed ? face-pressed : face;
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        commands: root.commands;
+        color: root.enabled ? root.tint : Theme.muted;
+        fill: root.filled ? self.color : transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export global Icons {
+    out property <string> back: "M 15 4 L 7 12 L 15 20";
+    out property <string> plus: "M 12 4 L 12 20 M 4 12 L 20 12";
+    out property <string> close: "M 5 5 L 19 19 M 19 5 L 5 19";
+    out property <string> check: "M 4 13 L 10 19 L 20 6";
+    out property <string> send: "M 4 12 L 4 4 L 21 12 L 4 20 Z";
+    out property <string> phone: "M 5 3 L 9 3 L 11 8 L 8.5 10 C 9.5 12.5 11.5 14.5 14 15.5 L 16 13 L 21 15 L 21 19 C 21 20.5 20 21 19 21 C 10 20.5 3.5 14 3 5 C 3 4 4 3 5 3 Z";
+    out property <string> video: "M 3 7 L 15 7 L 15 17 L 3 17 Z M 15 11 L 21 7.5 L 21 16.5 L 15 13";
+    out property <string> people: "M 9 11 C 11.2 11 13 9.2 13 7 C 13 4.8 11.2 3 9 3 C 6.8 3 5 4.8 5 7 C 5 9.2 6.8 11 9 11 M 2 20 C 2 16 5 14 9 14 C 13 14 16 16 16 20 M 16 4 C 18 4.3 19 5.5 19 7 C 19 8.5 18 9.7 16 10 M 19 14.5 C 21 15.5 22 17.5 22 20";
+    out property <string> menu: "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 20 18";
+    out property <string> lock: "M 5 11 L 19 11 L 19 21 L 5 21 Z M 8 11 L 8 7 C 8 4.8 9.8 3 12 3 C 14.2 3 16 4.8 16 7 L 16 11";
+    out property <string> mic: "M 12 3 C 13.7 3 15 4.3 15 6 L 15 11 C 15 12.7 13.7 14 12 14 C 10.3 14 9 12.7 9 11 L 9 6 C 9 4.3 10.3 3 12 3 M 5 11 C 5 15 8 18 12 18 C 16 18 19 15 19 11 M 12 18 L 12 21";
+    out property <string> mic-off: "M 12 3 C 13.7 3 15 4.3 15 6 L 15 11 C 15 12.7 13.7 14 12 14 C 10.3 14 9 12.7 9 11 L 9 6 C 9 4.3 10.3 3 12 3 M 5 11 C 5 15 8 18 12 18 C 16 18 19 15 19 11 M 12 18 L 12 21 M 3 3 L 21 21";
+    out property <string> video-off: "M 3 7 L 15 7 L 15 17 L 3 17 Z M 15 11 L 21 7.5 L 21 16.5 L 15 13 M 2 3 L 21 21";
+    out property <string> hang-up: "M 3 14 C 8 8.5 16 8.5 21 14 L 19 17 L 15.5 15.5 L 15.5 12.8 C 13 12 11 12 8.5 12.8 L 8.5 15.5 L 5 17 Z";
+    out property <string> backspace: "M 9 5 L 21 5 L 21 19 L 9 19 L 3 12 Z M 12 9 L 18 15 M 18 9 L 12 15";
+    out property <string> shift: "M 12 4 L 20 13 L 16 13 L 16 20 L 8 20 L 8 13 L 4 13 Z";
+    out property <string> eye: "M 2 12 C 6 5 18 5 22 12 C 18 19 6 19 2 12 M 12 15 C 13.7 15 15 13.7 15 12 C 15 10.3 13.7 9 12 9 C 10.3 9 9 10.3 9 12 C 9 13.7 10.3 15 12 15";
+    out property <string> keyboard: "M 2 6 L 22 6 L 22 18 L 2 18 Z M 6 10 L 6.1 10 M 10 10 L 10.1 10 M 14 10 L 14.1 10 M 18 10 L 18.1 10 M 8 14 L 16 14";
+}
+
+// Initials on a coloured disc.
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <color> disc: Theme.raised;
+    in property <length> font-size: Theme.body;
+    width: 52px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: disc;
+    Text {
+        text: root.initials;
+        font-size: root.font-size;
+        color: white;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> disc: Theme.accent;
+    height: 28px;
+    width: max(28px, t.preferred-width + 16px);
+    border-radius: 14px;
+    background: disc;
+    t := Text {
+        text: root.text;
+        font-size: Theme.small;
+        color: Theme.bg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A line of text to edit. The on-screen keyboard types into the focused one.
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> can-reveal;
+    in property <length> font-size: Theme.title;
+    in-out property <string> text <=> input.text;
+    out property <bool> has-focus: input.has-focus;
+    property <bool> revealed;
+    callback accepted();
+    callback edited();
+    // With the cursor at the end, to go on typing or to correct.
+    public function take-focus() {
+        input.focus();
+        input.set-selection-offsets(100000, 100000);
+    }
+    public function drop-focus() { input.clear-focus(); }
+
+    height: 60px;
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: 2px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+
+    TouchArea { clicked => { input.focus(); } }
+
+    Rectangle {
+        x: 16px;
+        width: parent.width - 32px - (root.can-reveal ? 60px : 0px);
+        clip: true;
+
+        if input.text == "": Text {
+            x: 0;
+            text: root.placeholder;
+            font-size: root.font-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            height: 100%;
+        }
+        input := TextInput {
+            // Keep the cursor visible in long texts.
+            x: min(0px, parent.width - self.cursor-end - 4px);
+            property <length> cursor-end: self.preferred-width;
+            width: max(parent.width, self.preferred-width);
+            height: 100%;
+            single-line: true;
+            font-size: root.font-size;
+            color: Theme.text;
+            text-cursor-width: 2px;
+            vertical-alignment: center;
+            input-type: root.secret && !root.revealed ? InputType.password : InputType.text;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+        }
+    }
+
+    if root.can-reveal: IconButton {
+        x: parent.width - self.width;
+        y: 0;
+        commands: Icons.eye;
+        tint: root.revealed ? Theme.accent : Theme.muted;
+        clicked => { root.revealed = !root.revealed; }
+    }
+}
+
+// Can be touched and dragged anywhere along its width.
+export component Slider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in-out property <float> value;
+    out property <bool> pressed: touch.pressed;
+    // While the finger moves, and once when it is lifted.
+    callback moved(value: float);
+    callback released(value: float);
+
+    property <length> knob: 40px;
+    property <length> way: self.width - knob;
+    property <float> part: (value - minimum) / (maximum - minimum);
+    function follow() {
+        root.value = root.minimum + (root.maximum - root.minimum)
+            * clamp((touch.mouse-x - root.knob / 2) / root.way, 0, 1);
+        root.moved(root.value);
+    }
+
+    height: 60px;
+    min-width: 200px;
+    Rectangle {
+        x: root.knob / 2;
+        width: root.way;
+        height: 10px;
+        border-radius: 5px;
+        background: Theme.raised;
+    }
+    Rectangle {
+        x: root.knob / 2;
+        width: root.way * root.part;
+        height: 10px;
+        border-radius: 5px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: root.way * root.part;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: touch.pressed ? Theme.accent : Theme.text;
+    }
+    touch := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { root.follow(); }
+            if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.released(root.value);
+            }
+        }
+        moved => { root.follow(); }
+    }
+}
+
+// Three dots taking turns; cheap to redraw.
+export component Busy inherits HorizontalLayout {
+    property <int> step: mod(floor(animation-tick() / 350ms), 3);
+    spacing: 12px;
+    alignment: center;
+    for i in 3: Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.step == i ? Theme.accent : Theme.raised;
+    }
+}

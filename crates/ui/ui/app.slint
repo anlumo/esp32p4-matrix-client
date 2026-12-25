@@ -1,0 +1,26 @@
+import "../fonts/MatrixUI-Regular.ttf";
+import { Theme } from "theme.slint";
+import { Glyphs } from "glyphs.slint";
+import { KeyboardInput } from "keyboard.slint";
+import { WifiView, Wifi, WifiStep, Network } from "wifi.slint";
+import { LoginView, Login, Nav, Page } from "login.slint";
+import { ChatView, Chat, Backlight, Volume, RoomRow, MessageRow } from "chat.slint";
+import { VerifyView, Verify, VerifyStep, TrustLevel, Picture, PeopleView, People, Person } from "verify.slint";
+
+export { Wifi, WifiStep, Network, KeyboardInput, Glyphs, Login, Nav, Page, Chat, RoomRow, MessageRow }
+export { Backlight, Volume, Verify, VerifyStep, TrustLevel, Picture, People, Person }
+
+export component App inherits Window {
+    width: 1280px;
+    height: 720px;
+    background: Theme.bg;
+    default-font-family: "Matrix UI";
+    default-font-size: Theme.body;
+
+    // Leaving the login page also drops the typed password.
+    if Nav.page == Page.wifi: WifiView { }
+    if Nav.page == Page.login: LoginView { }
+    if Nav.page == Page.chats: ChatView { }
+    if Nav.page == Page.verify: VerifyView { }
+    if Nav.page == Page.people: PeopleView { }
+}

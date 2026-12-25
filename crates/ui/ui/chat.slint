@@ -1,0 +1,597 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider } from "widgets.slint";
+import { Keyboard } from "keyboard.slint";
+import { Nav } from "login.slint";
+import { Verify, TrustLevel, People } from "verify.slint";
+
+export struct RoomRow {
+    id: string,
+    name: string,
+    initials: string,
+    disc: color,
+    preview: string,
+    time: string,
+    unread: int,
+    invited: bool,
+}
+
+export struct MessageRow {
+    // Transaction of a message that failed, to send it again.
+    transaction: string,
+    // Heading above the first message of a day.
+    day: string,
+    // Empty for our own messages and when the one before is from the same person.
+    sender: string,
+    text: string,
+    // Time and state.
+    note: string,
+    own: bool,
+    // Not something a person wrote.
+    quiet: bool,
+    failed: bool,
+}
+
+export global Chat {
+    in property <[RoomRow]> rooms;
+    // False until the first answer of the server.
+    in property <bool> loaded;
+    in property <bool> online: true;
+    in property <string> account;
+    in property <string> device;
+    // Something that did not work; goes away by itself.
+    in property <string> failure;
+
+    // The open room; empty without one.
+    in-out property <string> room;
+    in property <string> title;
+    in property <bool> encrypted;
+    in property <bool> invited;
+    in property <[MessageRow]> messages;
+    in property <bool> has-older;
+    in property <bool> loading-older;
+    // Set before older messages are put in front, to keep the place.
+    in property <bool> grows-upwards;
+    in-out property <bool> menu;
+
+    callback open(room: string);
+    callback send(text: string);
+    callback retry(transaction: string);
+    callback older();
+    callback join();
+    callback leave();
+    callback logout();
+}
+
+export global Backlight {
+    // Not less, or nobody finds the way back.
+    out property <int> lowest: 5;
+    in-out property <int> percent: 80;
+    // A slider is held, this one or another: not a long press on the page.
+    in-out property <bool> held;
+    // Try a brightness, and keep the last one.
+    callback show(percent: int);
+    callback keep(percent: int);
+}
+
+// How loud, in percent; 0 is off.
+export global Volume {
+    in-out property <int> speaker: 60;
+    in-out property <int> microphone: 75;
+    // Try a volume, and keep the last one.
+    callback show-speaker(percent: int);
+    callback keep-speaker(percent: int);
+    callback show-microphone(percent: int);
+    callback keep-microphone(percent: int);
+}
+
+// One setting with a slider.
+component Level inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> lowest: 0;
+    in-out property <int> percent;
+    callback show(percent: int);
+    callback keep(percent: int);
+    spacing: 24px;
+    Text {
+        width: 140px;
+        text: root.label;
+        font-size: Theme.body;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    Slider {
+        horizontal-stretch: 1;
+        minimum: root.lowest;
+        maximum: 100;
+        value: root.percent;
+        moved(value) => {
+            Backlight.held = true;
+            if (round(value) != root.percent) {
+                root.percent = round(value);
+                root.show(root.percent);
+            }
+        }
+        released => {
+            Backlight.held = false;
+            root.keep(root.percent);
+        }
+    }
+    Text {
+        width: 70px;
+        text: root.percent == 0 ? "Aus" : root.percent + " %";
+        font-size: Theme.body;
+        color: Theme.muted;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+component RoomLine inherits Rectangle {
+    in property <RoomRow> entry;
+    in property <bool> selected;
+    callback clicked();
+    height: 84px;
+    background: touch.pressed ? Theme.raised-pressed : selected ? Theme.raised : transparent;
+    touch := TouchArea { clicked => { root.clicked(); } }
+
+    Avatar {
+        x: 16px;
+        y: 16px;
+        initials: entry.initials;
+        disc: entry.disc;
+    }
+    Text {
+        x: 82px;
+        y: 12px;
+        width: parent.width - self.x - time.width - 24px;
+        text: entry.name;
+        font-size: Theme.body;
+        color: Theme.text;
+        overflow: elide;
+    }
+    time := Text {
+        x: parent.width - self.width - 14px;
+        y: 15px;
+        text: entry.time;
+        font-size: Theme.small;
+        color: entry.unread > 0 ? Theme.accent : Theme.muted;
+    }
+    Text {
+        x: 82px;
+        y: 44px;
+        width: parent.width - self.x - (entry.unread > 0 ? 66px : 14px);
+        text: entry.invited ? "Einladung" : entry.preview;
+        font-size: Theme.small;
+        color: entry.invited ? Theme.accent : Theme.muted;
+        overflow: elide;
+    }
+    if entry.unread > 0: Badge {
+        x: parent.width - self.width - 14px;
+        y: 42px;
+        text: entry.unread > 99 ? "99+" : entry.unread;
+    }
+}
+
+component Bubble inherits VerticalLayout {
+    in property <MessageRow> entry;
+    in property <length> widest;
+    padding-top: entry.sender != "" ? 12px : 5px;
+    spacing: 6px;
+
+    if entry.day != "": Text {
+        height: 40px;
+        text: entry.day;
+        font-size: Theme.small;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    HorizontalLayout {
+        alignment: entry.own ? end : start;
+        Rectangle {
+            width: min(root.widest,
+                max(body.preferred-width, note.preferred-width, name.preferred-width) + 28px);
+            border-radius: 12px;
+            background: entry.own ? Theme.own-bubble : Theme.raised;
+            VerticalLayout {
+                padding: 14px;
+                padding-top: 9px;
+                padding-bottom: 8px;
+                spacing: 3px;
+                name := Text {
+                    height: entry.sender != "" ? self.preferred-height : 0px;
+                    text: entry.sender;
+                    font-size: Theme.small;
+                    color: Theme.accent;
+                    overflow: elide;
+                }
+                body := Text {
+                    text: entry.text;
+                    font-size: Theme.body;
+                    color: entry.quiet ? Theme.muted : Theme.text;
+                    wrap: word-wrap;
+                }
+                note := Text {
+                    text: entry.note;
+                    font-size: Theme.small;
+                    color: entry.failed ? Theme.warning : Theme.muted;
+                    horizontal-alignment: right;
+                }
+            }
+            if entry.failed: TouchArea {
+                clicked => { Chat.retry(entry.transaction); }
+            }
+        }
+    }
+}
+
+component Messages inherits Rectangle {
+    clip: true;
+    // Show the newest message, until the user scrolls up.
+    property <bool> at-end: true;
+    property <length> last-height;
+
+    public function show-end() {
+        at-end = true;
+        flick.content-y = min(0px, flick.height - flick.content-height);
+    }
+    function moved() {
+        if (Chat.grows-upwards && !at-end) {
+            flick.content-y -= flick.content-height - last-height;
+        } else if (at-end) {
+            show-end();
+        }
+        last-height = flick.content-height;
+    }
+
+    flick := Flickable {
+        content-width: self.width;
+        content-height: max(self.height, content.preferred-height);
+        property <length> watched: self.content-height - self.height;
+        changed watched => { root.moved(); }
+        flicked => {
+            root.at-end = self.content-y < self.height - self.content-height + 60px;
+        }
+        content := VerticalLayout {
+            y: parent.content-height - self.preferred-height;
+            width: parent.width;
+            height: self.preferred-height;
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-bottom: 12px;
+            if Chat.has-older: HorizontalLayout {
+                alignment: center;
+                padding-top: 12px;
+                Button {
+                    text: Chat.loading-older ? "Wird geladen…" : "Ältere Nachrichten";
+                    enabled: !Chat.loading-older;
+                    clicked => { Chat.older(); }
+                }
+            }
+            for row in Chat.messages: Bubble {
+                entry: row;
+                widest: root.width * 0.76;
+            }
+        }
+    }
+}
+
+export component ChatView inherits Rectangle {
+    background: Theme.bg;
+    property <length> list-width: 400px;
+    property <bool> typing: composer.has-focus;
+    // Start with the letters again next time.
+    changed typing => { if (!typing) { keyboard.reset(); } }
+    // The part above the on-screen keyboard.
+    property <length> free-height: typing ? self.height - keyboard.height : self.height;
+
+    function send() {
+        if (composer.text != "") {
+            messages.show-end();
+            Chat.send(composer.text);
+            composer.text = "";
+        }
+    }
+
+    // --- Rooms ---
+    Rectangle {
+        x: 0;
+        width: root.list-width;
+        background: Theme.panel;
+        VerticalLayout {
+            Rectangle {
+                height: 76px;
+                Text {
+                    x: 20px;
+                    text: "Chats";
+                    font-size: Theme.large;
+                    color: Theme.text;
+                }
+                IconButton {
+                    x: parent.width - 2 * self.width - 16px;
+                    commands: Icons.plus;
+                    clicked => { People.open(); }
+                }
+                IconButton {
+                    x: parent.width - self.width - 10px;
+                    commands: Icons.menu;
+                    clicked => {
+                        composer.drop-focus();
+                        Chat.menu = !Chat.menu;
+                    }
+                }
+            }
+            if !Chat.online: Rectangle {
+                height: 40px;
+                background: Theme.warning;
+                Text {
+                    text: "Keine Verbindung zum Server";
+                    font-size: Theme.small;
+                    color: Theme.bg;
+                }
+            }
+            if Verify.trust == TrustLevel.unverified: Rectangle {
+                height: 48px;
+                background: verify-touch.pressed ? Theme.raised-pressed : Theme.raised;
+                verify-touch := TouchArea { clicked => { Verify.open(); } }
+                Text {
+                    text: "Dieses Gerät bestätigen";
+                    font-size: Theme.small;
+                    color: Theme.warning;
+                }
+            }
+            if !Chat.loaded: VerticalLayout {
+                alignment: center;
+                spacing: 24px;
+                Text {
+                    text: "Chats werden geladen…";
+                    font-size: Theme.body;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                }
+                Busy { }
+            }
+            if Chat.loaded && Chat.rooms.length == 0: Text {
+                text: "Noch keine Chats";
+                font-size: Theme.body;
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if Chat.loaded && Chat.rooms.length > 0: ListView {
+                vertical-stretch: 1;
+                for row in Chat.rooms: RoomLine {
+                    entry: row;
+                    selected: row.id == Chat.room && !Chat.menu;
+                    clicked => {
+                        Chat.menu = false;
+                        if (row.id != Chat.room) {
+                            // A draft must not end up in another room.
+                            composer.text = "";
+                            composer.drop-focus();
+                            messages.show-end();
+                            Chat.open(row.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- The open room ---
+    Rectangle {
+        x: root.list-width;
+        width: parent.width - root.list-width;
+        y: 0;
+        height: root.free-height;
+        visible: Chat.room != "" && !Chat.menu;
+
+        Rectangle {
+            y: 0;
+            height: 76px;
+            Text {
+                x: 24px;
+                width: parent.width - 48px - (Chat.encrypted ? 40px : 0px);
+                text: Chat.title;
+                font-size: Theme.title;
+                color: Theme.text;
+                overflow: elide;
+            }
+            if Chat.encrypted: Icon {
+                x: parent.width - 48px;
+                y: 25px;
+                width: 24px;
+                height: 24px;
+                commands: Icons.lock;
+                color: Theme.accent;
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.line;
+            }
+        }
+        messages := Messages {
+            y: 76px;
+            height: parent.height - 76px - 80px;
+            visible: !Chat.invited;
+        }
+        // Touching the messages puts the keyboard away.
+        if root.typing: TouchArea {
+            y: 0;
+            height: 76px;
+            clicked => { composer.drop-focus(); }
+        }
+        composer := Field {
+            x: 16px;
+            y: parent.height - 70px;
+            width: parent.width - 32px - 70px;
+            visible: !Chat.invited;
+            placeholder: Chat.encrypted ? "Verschlüsselte Nachricht" : "Nachricht";
+            font-size: Theme.body;
+            accepted => { root.send(); }
+        }
+        IconButton {
+            x: parent.width - 16px - self.width;
+            y: parent.height - 70px;
+            visible: !Chat.invited;
+            commands: Icons.send;
+            filled: true;
+            icon-size: 26px;
+            face: Theme.accent;
+            face-pressed: Theme.accent-pressed;
+            clicked => { root.send(); }
+        }
+
+        if Chat.invited: VerticalLayout {
+            y: 76px;
+            height: parent.height - 76px;
+            alignment: center;
+            spacing: 32px;
+            Text {
+                text: "Du bist in diesen Chat eingeladen";
+                font-size: Theme.title;
+                color: Theme.text;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 24px;
+                Button {
+                    text: "Beitreten";
+                    kind: ButtonKind.primary;
+                    clicked => { Chat.join(); }
+                }
+                Button {
+                    text: "Ablehnen";
+                    clicked => { Chat.leave(); }
+                }
+            }
+        }
+    }
+    if Chat.room == "" && !Chat.menu && Chat.loaded: Text {
+        x: root.list-width;
+        width: parent.width - root.list-width;
+        text: "Wähle links einen Chat";
+        font-size: Theme.title;
+        color: Theme.muted;
+        horizontal-alignment: center;
+    }
+
+    // --- Menu ---
+    if Chat.menu: Rectangle {
+        x: root.list-width;
+        width: parent.width - root.list-width;
+        background: Theme.bg;
+        property <bool> sure;
+        VerticalLayout {
+            padding: 40px;
+            spacing: 24px;
+            alignment: start;
+            Text {
+                text: Chat.account;
+                font-size: Theme.title;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                text: "Dieses Gerät: " + Chat.device;
+                font-size: Theme.body;
+                color: Theme.muted;
+            }
+            if Verify.trust != TrustLevel.unknown: Text {
+                text: Verify.trust == TrustLevel.verified
+                        ? (Verify.backup ? "Bestätigt, mit Sicherung der Schlüssel" : "Bestätigt, aber ohne Sicherung der Schlüssel")
+                    : Verify.trust == TrustLevel.unverified ? "Noch nicht bestätigt"
+                    : Verify.trust == TrustLevel.no-identity
+                        ? "Dein Konto hat noch keine Verschlüsselung für mehrere Geräte. Einrichten kannst du sie in Element."
+                    : "";
+                font-size: Theme.body;
+                color: Verify.trust == TrustLevel.verified ? Theme.accent : Theme.warning;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 24px;
+                Button {
+                    text: "WLAN";
+                    clicked => {
+                        Chat.menu = false;
+                        Nav.show-wifi();
+                    }
+                }
+                if Verify.trust == TrustLevel.unverified || (Verify.trust == TrustLevel.verified && !Verify.backup): Button {
+                    text: "Gerät bestätigen";
+                    kind: ButtonKind.primary;
+                    clicked => { Chat.menu = false; Verify.open(); }
+                }
+                Button {
+                    text: "Abmelden";
+                    enabled: !sure;
+                    clicked => { sure = true; }
+                }
+            }
+            if !sure: VerticalLayout {
+                Level {
+                    label: "Helligkeit";
+                    lowest: Backlight.lowest;
+                    percent <=> Backlight.percent;
+                    show(percent) => { Backlight.show(percent); }
+                    keep(percent) => { Backlight.keep(percent); }
+                }
+                Level {
+                    label: "Lautsprecher";
+                    percent <=> Volume.speaker;
+                    show(percent) => { Volume.show-speaker(percent); }
+                    keep(percent) => { Volume.keep-speaker(percent); }
+                }
+                Level {
+                    label: "Mikrofon";
+                    percent <=> Volume.microphone;
+                    show(percent) => { Volume.show-microphone(percent); }
+                    keep(percent) => { Volume.keep-microphone(percent); }
+                }
+            }
+            if sure: Text {
+                text: "Beim Abmelden löscht das Gerät seine Schlüssel. Verschlüsselte Nachrichten, die kein anderes deiner Geräte lesen kann, sind dann verloren.";
+                font-size: Theme.body;
+                color: Theme.warning;
+                wrap: word-wrap;
+            }
+            if sure: HorizontalLayout {
+                alignment: start;
+                spacing: 24px;
+                Button {
+                    text: "Abmelden und löschen";
+                    kind: ButtonKind.danger;
+                    clicked => { Chat.menu = false; Chat.logout(); }
+                }
+                Button { text: "Abbrechen"; clicked => { sure = false; } }
+            }
+        }
+    }
+
+    keyboard := Keyboard {
+        y: parent.height - self.height;
+        visible: root.typing;
+        action: "Senden";
+    }
+
+    if Chat.failure != "": Rectangle {
+        x: root.list-width + 24px;
+        y: 88px;
+        width: parent.width - root.list-width - 48px;
+        height: 64px;
+        border-radius: Theme.radius;
+        background: Theme.danger-pressed;
+        Text {
+            x: 20px;
+            width: parent.width - 40px;
+            text: Chat.failure;
+            font-size: Theme.body;
+            color: Theme.text;
+            overflow: elide;
+        }
+    }
+}

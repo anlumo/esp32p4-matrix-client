@@ -1,0 +1,11 @@
+# Written to 0x9000, where the factory bootloader looks for it.
+#
+# `nvs` is where the r2cd display firmware has it, so its WiFi login can be taken
+# over. `store` holds the Matrix session and the encryption keys, `store_test`
+# those of test builds (feature `remote`), which must not touch the user's login.
+#
+# Name,   Type, SubType,   Offset,    Size
+nvs,      data, nvs,       0xA000,    0x5000,
+app,      app,  factory,   0x10000,   0xF00000,
+store,    data, undefined, 0x1000000, 0x800000,
+store_test, data, undefined, 0x1800000, 0x800000,

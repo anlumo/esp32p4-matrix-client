@@ -1,0 +1,18 @@
+[build]
+target = "riscv32imafc-esp-espidf"
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[target.'cfg(target_os = "espidf")']
+linker = "ldproxy"
+# IDF 6 uses picolibc; std has to know, and the width of time_t.
+rustflags = ["--cfg", "espidf_time64", "--cfg", "espidf_picolibc"]
+
+[env]
+MCU = "esp32p4"
+IDF_PATH = "/home/anlumo/esp/esp-idf-6.0.2"
+ESP_IDF_VERSION = "v6.0.2"
+# bindgen: the system's libclang
+LIBCLANG_PATH = "/usr/lib"
+CARGO_WORKSPACE_DIR = { value = "", relative = true }

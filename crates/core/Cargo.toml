@@ -1,0 +1,8 @@
+[package]
+name = "p4m-core"
+version = "0.1.0"
+edition = "2021"
+description = "Logic of the Matrix client that needs no hardware"
+
+[dependencies]
+crc32fast = { version = "1", default-features = false }

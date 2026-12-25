@@ -1,0 +1,9 @@
+//! Logic of the Matrix client that needs no hardware, so `cargo test` covers it
+//! on the PC.
+
+pub mod clock;
+pub mod kv;
+pub mod portal;
+pub mod sas;
+pub mod volume;
+pub mod wifi;

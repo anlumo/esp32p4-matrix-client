@@ -1,0 +1,3 @@
+# Overrides the ESP-IDF target of the firmware's configuration one level up.
+[build]
+target = "x86_64-unknown-linux-gnu"

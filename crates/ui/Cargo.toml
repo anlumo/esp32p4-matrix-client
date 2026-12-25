@@ -1,0 +1,20 @@
+[package]
+name = "p4m-ui"
+version = "0.1.0"
+edition = "2021"
+description = "Screens of the Matrix client (Slint), shared by the firmware and the simulator"
+
+[dependencies]
+# No `std` feature: it pulls in a system font loader that does not build for
+# ESP-IDF. The fonts are embedded at build time instead (build.rs).
+slint = { version = "=1.19.1", default-features = false, features = [
+    "compat-1-2",
+    "renderer-software",
+    "software-renderer-path",
+    "image-pixel-format-rgb565",
+    "libm",
+    "unsafe-single-threaded",
+] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

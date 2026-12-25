@@ -1,0 +1,47 @@
+[package]
+name = "esp32p4-matrix"
+version = "0.1.0"
+edition = "2024"
+description = "Matrix client for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7"
+
+# The crates that also run on the PC are a workspace of their own (crates/).
+[workspace]
+
+[features]
+# Test aid, never for normal use: a TCP server on port 4211 that feeds touches
+# and returns the picture (src/remote.rs).
+remote = []
+
+[dependencies]
+esp-idf-svc = "0.54"
+log = "0.4"
+http = "1"
+p4m-app = { path = "crates/app" }
+p4m-client = { path = "crates/client" }
+p4m-core = { path = "crates/core" }
+p4m-ui = { path = "crates/ui" }
+
+# Copies with small changes for the ESP32-P4, mainly 64-bit atomics from
+# `portable-atomic`. crates/Cargo.toml has the same list.
+[patch.crates-io]
+eyeball = { path = "vendor/eyeball" }
+matrix-sdk-common = { path = "vendor/matrix-sdk-common" }
+matrix-sdk-crypto = { path = "vendor/matrix-sdk-crypto" }
+
+[build-dependencies]
+embuild = "0.33.7"
+
+# Always build with --release: debug code is 30 to 300 times slower here.
+[profile.release]
+opt-level = 3
+debug = true
+
+[package.metadata.esp-idf-sys]
+esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]
+# Versions are pinned: other ones have not been tried with the firmware that is
+# on the ESP32-C6, which we do not replace.
+extra_components = [
+    { remote_component = { name = "espressif/esp_hosted", version = "2.11.7" } },
+    { remote_component = { name = "espressif/esp_wifi_remote", version = "1.2.5" } },
+    { bindings_header = "bindings.h" },
+]
