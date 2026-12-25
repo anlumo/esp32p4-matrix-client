@@ -1,7 +1,9 @@
 //! A client on the command line, to test against other clients. Reads commands
 //! from standard input and prints what changes.
 //!
-//!   cargo run -p p4m-client --features pc --example shell -- <user> <password>
+//!   cargo run -p p4m-client --features pc --example shell -- <user> <password> [flash]
+//!
+//! With a file for the flash the login in it goes on, also after `kill -9`.
 //!
 //! verify, accept, same, different, recover <key>, rooms, join <n>, send <n> <text>,
 //! show <n>, chat <user>, trust, logout. Instead of <n> the room ID works too.
@@ -19,8 +21,9 @@ use std::time::Duration;
 
 use p4m_client::api::Result;
 use p4m_client::client::Client;
+use p4m_client::pc::{FileFlash, http};
 use p4m_client::trust::Verification;
-use p4m_core::kv::{Kv, MemoryFlash};
+use p4m_core::kv::{Flash, Kv, MemoryFlash};
 use p4m_core::sas::PICTURES;
 
 /// Prints what the media has to say. The rest would look like answers of the shell.
@@ -45,18 +48,20 @@ fn main() {
     log::set_max_level(log::LevelFilter::Info);
     let mut args = std::env::args().skip(1);
     let (user, password) = (args.next().unwrap(), args.next().unwrap());
+    let flash: Box<dyn Flash> = match args.next() {
+        Some(file) => Box::new(FileFlash::open(Path::new(&file), 8 << 20).unwrap()),
+        None => Box::new(MemoryFlash::new(8 << 20)),
+    };
+    let kv = Arc::new(Kv::open(flash).unwrap());
     let env = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testserver/data/env");
     let env = std::fs::read_to_string(env).unwrap();
     let host = env.lines().find_map(|l| l.strip_prefix("HOST_IP="));
-    let client = Client::login(
-        p4m_client::pc::http(),
-        Arc::new(Kv::open(Box::new(MemoryFlash::new(8 << 20))).unwrap()),
-        &format!("http://{}:18008", host.unwrap()),
-        &user,
-        &password,
-        "p4m shell",
-    );
-    let client = Arc::new(client.unwrap());
+    let client = Client::restore(http(), kv.clone()).unwrap();
+    let client = client.unwrap_or_else(|| {
+        let server = format!("http://{}:18008", host.unwrap());
+        Client::login(http(), kv, &server, &user, &password, "p4m shell").unwrap()
+    });
+    let client = Arc::new(client);
     println!("logged in as {}, {}", client.user(), client.device());
 
     let calls = Arc::new(calls::Calls::new(client.clone()));
