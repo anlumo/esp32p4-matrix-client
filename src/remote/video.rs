@@ -25,7 +25,7 @@ use p4m_video::Decoder;
 use p4m_video::ivf::IvfReader;
 
 use crate::Event;
-use crate::board::camera::{HEIGHT, WIDTH};
+use crate::board::camera::Mode;
 use crate::board::h264::Encoder;
 use crate::board::load::Load;
 use crate::board::memory::{DmaBuffer, write_back};
@@ -231,6 +231,11 @@ impl OwnSide {
     }
 }
 
+/// As the camera's.
+const MODE: Mode = Mode::Large;
+const WIDTH: usize = MODE.width();
+const HEIGHT: usize = MODE.height();
+
 /// Colours with a square that moves, on its side as the camera's pictures are.
 struct TestPicture(DmaBuffer);
 
@@ -302,7 +307,7 @@ fn own_side(events: &Sender<Event>, fps: u32, stop: &AtomicBool) -> Result<Strin
             *sum += begin.elapsed();
             begin = Instant::now();
         };
-        ppa.turn(&picture.0, &mut upright, SIZE)?;
+        ppa.turn((&picture.0, MODE), &mut upright, SIZE)?;
         measure(&mut turning);
         bytes += encoder.encode(&upright, 0)?.data.len();
         measure(&mut encoding);
@@ -310,9 +315,12 @@ fn own_side(events: &Sender<Event>, fps: u32, stop: &AtomicBool) -> Result<Strin
         // The preview comes second, as in board/video.rs.
         if !late || last_preview.elapsed() > Duration::from_millis(100) {
             last_preview = Instant::now();
-            let drawn = previews
-                .iter_mut()
-                .find_map(|preview| Some(ppa.draw(&picture.0, preview)?.map(|()| preview.clone())));
+            let drawn = previews.iter_mut().find_map(|preview| {
+                Some(
+                    ppa.draw((&picture.0, MODE), preview)?
+                        .map(|()| preview.clone()),
+                )
+            });
             if let Some(preview) = drawn {
                 shown += 1;
                 let _ = events.send(Event::Preview(Some(preview?)));

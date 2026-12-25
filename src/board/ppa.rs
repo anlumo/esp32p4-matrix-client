@@ -1,15 +1,15 @@
 //! The PPA (pixel processing accelerator) scales, turns and converts pictures of the
 //! camera and of the others in a call without the CPU.
 //!
-//! The camera is mounted on its side: its pictures are 1280x720, and upright they are
-//! 720x1280. Everything here comes out upright. Sizes are in sixteenths of that, because
-//! the PPA scales in such steps.
+//! The camera is mounted on its side: its pictures are 1280x720 or 640x360, and upright
+//! they are portraits. Everything here comes out upright. Sizes are in sixteenths of
+//! 720x1280, because the PPA scales in such steps.
 
 use std::sync::Arc;
 
 use esp_idf_svc::sys::*;
 
-use super::camera::{HEIGHT, WIDTH};
+use super::camera::Mode;
 use super::check;
 use super::display::{PANEL_H, PANEL_W};
 use super::memory::DmaBuffer;
@@ -28,7 +28,7 @@ impl Picture {
     /// An upright picture of 45x80 pixels times `sixteenths`, with the top left corner at
     /// a point of the turned screen.
     pub fn new(sixteenths: usize, (x, y): (usize, usize)) -> Result<Self, EspError> {
-        let (w, h) = (HEIGHT / 16 * sixteenths, WIDTH / 16 * sixteenths);
+        let (w, h) = (45 * sixteenths, 80 * sixteenths);
         Ok(Self {
             pixels: DmaBuffer::new(w * h * 2)?,
             x: y,
@@ -101,7 +101,7 @@ impl Shared {
     }
 }
 
-/// For a small preview the PPA reads only every third line of the camera's picture: that
+/// For a preview that is much smaller the PPA reads only every third line of the camera's picture: that
 /// takes a third of the time, and U and V lines still take turns.
 const SKIP: usize = 3;
 
@@ -110,7 +110,7 @@ const SKIP: usize = 3;
 /// sixteenths. Other sizes do not come out even.
 pub fn video_size(sixteenths: usize) -> (usize, usize) {
     assert!(matches!(sixteenths, 4 | 8 | 12 | 16));
-    (HEIGHT / 16 * sixteenths / 16 * 16, WIDTH / 16 * sixteenths)
+    (45 * sixteenths / 16 * 16, 80 * sixteenths)
 }
 
 pub struct Ppa(ppa_client_handle_t);
@@ -151,11 +151,12 @@ impl Ppa {
     /// `picture`.
     pub fn draw(
         &self,
-        frame: &DmaBuffer,
+        (frame, mode): (&DmaBuffer, Mode),
         picture: &mut Arc<Picture>,
     ) -> Option<Result<(), EspError>> {
         let picture = Arc::get_mut(picture)?;
-        let mut job = job(frame, (WIDTH, HEIGHT), picture.w as f32 / WIDTH as f32);
+        let (width, height) = (mode.width(), mode.height());
+        let mut job = job(frame, (width, height), picture.w as f32 / width as f32);
         if job.scale_y * SKIP as f32 <= 1.0 {
             // Lines that are three times as long, of which only the first part is used
             job.in_.pic_w *= SKIP as u32;
@@ -178,16 +179,17 @@ impl Ppa {
     /// so that others can read what is held into the camera.
     pub fn turn(
         &self,
-        frame: &DmaBuffer,
+        (frame, mode): (&DmaBuffer, Mode),
         to: &mut DmaBuffer,
         sixteenths: usize,
     ) -> Result<(), EspError> {
         let (width, height) = video_size(sixteenths);
-        let mut job = job(frame, (WIDTH, HEIGHT), sixteenths as f32 / 16.0);
+        let size = (mode.width(), mode.height());
+        let mut job = job(frame, size, height as f32 / size.0 as f32);
         // What the rounded width has less is cut off on both sides.
-        let used = width * 16 / sixteenths;
+        let used = width * size.0 / height;
         job.in_.block_h = used as u32;
-        job.in_.block_offset_y = ((HEIGHT - used) / 2) as u32;
+        job.in_.block_offset_y = ((size.1 - used) / 2) as u32;
         job.out.buffer = to.start().cast();
         job.out.buffer_size = to.len() as u32;
         job.out.pic_w = width as u32;

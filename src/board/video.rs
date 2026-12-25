@@ -11,7 +11,7 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info, warn};
 
-use super::camera::{Camera, FPS, Frame};
+use super::camera::{Camera, FPS, Frame, Mode};
 use super::h264::{Encoder, Packet};
 use super::memory::DmaBuffer;
 use super::ppa::{self, Picture, Ppa};
@@ -67,7 +67,14 @@ pub struct Video {
 }
 
 impl Video {
-    pub fn start(preview: Option<Preview>, encoding: Option<Encoding>) -> Result<Self, EspError> {
+    /// `mode`: for tests, otherwise the smallest that is enough.
+    pub fn start(
+        preview: Option<Preview>,
+        encoding: Option<Encoding>,
+        mode: Option<Mode>,
+    ) -> Result<Self, EspError> {
+        let small = encoding.as_ref().is_none_or(|encoding| encoding.size <= 8);
+        let mode = mode.unwrap_or(if small { Mode::Small } else { Mode::Large });
         let control = Arc::new(Control::default());
         let shared = control.clone();
         let config = ThreadSpawnConfiguration {
@@ -82,7 +89,7 @@ impl Video {
         let task = std::thread::Builder::new()
             .name("camera".into())
             .stack_size(STACK)
-            .spawn(move || match Pipeline::new(preview, encoding) {
+            .spawn(move || match Pipeline::new(mode, preview, encoding) {
                 Ok(mut pipeline) => {
                     let _ = started.send(Ok(()));
                     pipeline.run(&shared);
@@ -122,7 +129,11 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(preview: Option<Preview>, encoding: Option<Encoding>) -> Result<Self, EspError> {
+    fn new(
+        mode: Mode,
+        preview: Option<Preview>,
+        encoding: Option<Encoding>,
+    ) -> Result<Self, EspError> {
         let preview = preview
             .map(|preview| {
                 let new = || Picture::new(preview.size, preview.position).map(Arc::new);
@@ -144,7 +155,7 @@ impl Pipeline {
             encoding,
             last_preview: Instant::now(),
             stats: Stats::default(),
-            camera: Camera::start()?,
+            camera: Camera::start(mode)?,
         })
     }
 
@@ -184,7 +195,7 @@ impl Pipeline {
         self.last_preview = start;
         // If the screen is busy with all of them, it gets the next one.
         let drawn = pictures.iter_mut().find_map(|picture| {
-            let result = self.ppa.draw(frame.pixels(), picture)?;
+            let result = self.ppa.draw((frame.pixels(), frame.mode()), picture)?;
             Some(result.map(|()| picture.clone()))
         });
         self.stats.drawing += start.elapsed();
@@ -206,7 +217,8 @@ impl Pipeline {
             encoder.request_key_frame()?;
         }
         let start = Instant::now();
-        self.ppa.turn(frame.pixels(), upright, encoding.size)?;
+        let raw = (frame.pixels(), frame.mode());
+        self.ppa.turn(raw, upright, encoding.size)?;
         let turned = Instant::now();
         let packet = encoder.encode(upright, frame.time)?;
         self.stats.turning += turned - start;

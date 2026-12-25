@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 
 use crate::Event;
-use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
+use crate::board::camera::{Camera, Mode};
 use crate::board::h264::Packet;
 use crate::board::load::Load;
 use crate::board::video::{Control, Encoding, Preview, Video};
@@ -141,7 +141,7 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
 }
 
 fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
-    let camera = Camera::start().map_err(std::io::Error::other)?;
+    let camera = Camera::start(Mode::Large).map_err(std::io::Error::other)?;
     let mut frame = None;
     // Exposure and white balance need a moment.
     let start = Instant::now();
@@ -153,10 +153,10 @@ fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
     };
     let state = camera.state();
     info!("camera: {state}");
-    let pixels = frame.pixels()[..FRAME_BYTES].to_vec();
+    let pixels = frame.pixels()[..Mode::Large.bytes()].to_vec();
     drop(frame);
     drop(camera);
-    writeln!(stream, "{WIDTH} {HEIGHT} {state}")?;
+    writeln!(stream, "1280 720 {state}")?;
     stream.write_all(&pixels)
 }
 
@@ -243,7 +243,7 @@ fn video(
     // flash in the picture.
     let load = Load::now();
     let mut measured = Instant::now();
-    let video = Video::start(screen, encoding).map_err(std::io::Error::other)?;
+    let video = Video::start(screen, encoding, None).map_err(std::io::Error::other)?;
     *control.lock().unwrap() = Some(video.control.clone());
     *VIDEO.lock().unwrap() = Some(video.control.clone());
 
