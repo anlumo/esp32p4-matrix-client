@@ -4,6 +4,10 @@
 #
 #   ./up.sh            start (keeps the data)
 #   ./up.sh --fresh    start with an empty server
+#
+# Tests on the PC alone do not depend on the WiFi with an address of Docker's own:
+#   HOST_IP=10.200.0.1 ./up.sh
+# The display needs the address in its network.
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
@@ -107,8 +111,8 @@ chmod 755 data
 chmod 644 data/livekit.yaml data/element.json data/synapse/app-service.yaml
 
 docker compose --env-file data/env up -d
-# A running Synapse does not notice a new configuration.
-docker compose --env-file data/env restart synapse
+# These two do not notice a new configuration while they run.
+docker compose --env-file data/env restart synapse element
 echo -n "waiting for Synapse"
 until curl -sf "http://$HOST_IP:18008/_matrix/client/versions" > /dev/null; do
     echo -n .

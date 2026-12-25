@@ -26,6 +26,18 @@ services:
     ports: ["${HOST_IP}:16080:6080", "127.0.0.1:16080:6080"]
     restart: on-failure
 
+  # `auth` asks LiveKit under the address the clients use. A firewall such as ufw keeps
+  # containers away from the host's ports, so give it that address in its own network.
+  auth-livekit:
+    image: alpine/socat
+    network_mode: "service:auth"
+    cap_add: [NET_ADMIN]
+    entrypoint:
+      - sh
+      - -c
+      - ip addr add ${HOST_IP}/32 dev lo; exec socat TCP-LISTEN:17880,fork,reuseaddr TCP:livekit:17880
+    restart: on-failure
+
   livekit:
     image: livekit/livekit-server:v1.13.11
     command: --config /etc/livekit.yaml
