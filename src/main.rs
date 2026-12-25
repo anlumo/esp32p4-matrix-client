@@ -45,6 +45,9 @@ pub enum Event {
     /// The pixels on the glass, for a screenshot.
     #[cfg(feature = "remote")]
     Shot(std::sync::mpsc::Sender<Vec<u8>>),
+    /// What the camera sees, to lie on top of the screen.
+    #[cfg(feature = "remote")]
+    Preview(Option<std::sync::Arc<board::ppa::Picture>>),
 }
 
 fn main() {
@@ -102,6 +105,8 @@ fn main() {
                     setup.show(&screen.app, event);
                 }
                 Event::Matrix(update) => setup.ui.update(update),
+                #[cfg(feature = "remote")]
+                Event::Preview(picture) => screen.set_preview(picture),
                 #[cfg(feature = "remote")]
                 Event::Shot(to) => {
                     let pixels = screen.display.front_buffer();

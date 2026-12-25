@@ -10,7 +10,7 @@ macro_rules! camera_modules {
 }
 
 pub mod audio;
-camera_modules!(camera, memory, ov5647);
+camera_modules!(camera, memory, ov5647, ppa, video);
 pub mod display;
 #[rustfmt::skip]
 mod panel_init;

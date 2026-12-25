@@ -7,6 +7,8 @@
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
   remote.py <ip> photo <file.png>      picture of the camera
+  remote.py <ip> camera preview <size> <x> <y> <seconds>
+                                       on the screen, in sixteenths of 1280x720
 
 The camera shows a private room: do not put its pictures into the repository.
 Needs Pillow for `shot`, and ffmpeg for `photo`.
@@ -116,6 +118,8 @@ if __name__ == "__main__":
     board, what, args = Board(sys.argv[1]), sys.argv[2], sys.argv[3:]
     if what == "get":
         board.send(f"get {args[0]}")
+    elif what == "camera":
+        board.send("camera " + " ".join(args))
     elif what in ("shot", "type", "photo"):
         getattr(board, what)(*args)
     else:

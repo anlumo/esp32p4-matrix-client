@@ -7,6 +7,7 @@
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
 //! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs)
+//! - `camera preview SIZE X Y SECONDS`: on the screen, in sixteenths of 1280x720
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,6 +18,7 @@ use log::{info, warn};
 
 use crate::Event;
 use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
+use crate::board::video::{Preview, Video};
 
 pub fn start_console(events: Sender<Event>) {
     std::thread::Builder::new()
@@ -82,7 +84,7 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
             let pixels = rx.recv_timeout(Duration::from_secs(5));
             stream.write_all(&pixels.map_err(std::io::Error::other)?)?;
         } else if let Some(line) = line.strip_prefix("camera ") {
-            camera(line, stream)?;
+            camera(line, stream, events)?;
         } else {
             command(&line, events);
         }
@@ -90,9 +92,13 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
     Ok(())
 }
 
-fn camera(line: &str, stream: &TcpStream) -> std::io::Result<()> {
-    match line.trim() {
-        "photo" => photo(stream)?,
+fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()> {
+    let mut words = line.split_whitespace();
+    let what = words.next().unwrap_or("");
+    let numbers: Vec<usize> = words.filter_map(|word| word.parse().ok()).collect();
+    match (what, numbers.as_slice()) {
+        ("photo", []) => photo(stream)?,
+        ("preview", &[size @ 1..=16, x, y, seconds]) => preview(events, size, (x, y), seconds)?,
         _ => warn!("camera: what is {line:?}?"),
     }
     Ok(())
@@ -116,6 +122,27 @@ fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
     drop(camera);
     writeln!(stream, "{WIDTH} {HEIGHT} {state}")?;
     stream.write_all(&pixels)
+}
+
+fn preview(
+    events: &Sender<Event>,
+    size: usize,
+    position: (usize, usize),
+    seconds: usize,
+) -> std::io::Result<()> {
+    let to_screen = events.clone();
+    let video = Video::start(Preview {
+        size,
+        position,
+        show: Box::new(move |picture| {
+            let _ = to_screen.send(Event::Preview(Some(picture)));
+        }),
+    })
+    .map_err(std::io::Error::other)?;
+    std::thread::sleep(Duration::from_secs(seconds as u64));
+    drop(video);
+    let _ = events.send(Event::Preview(None));
+    Ok(())
 }
 
 /// Fetch a page twice with the client's HTTP, to test certificates, redirections

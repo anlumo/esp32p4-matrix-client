@@ -7,6 +7,7 @@
 
 use core::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use esp_idf_svc::sys::*;
@@ -64,6 +65,8 @@ struct Pool {
     buffers: Vec<DmaBuffer>,
     free: Queue<usize>,
     done: Queue<Done>,
+    /// Pictures for which no buffer was free.
+    lost: AtomicU32,
 }
 
 // SAFETY: FreeRTOS locks the queues.
@@ -82,6 +85,8 @@ unsafe extern "C" fn next_buffer(
     if unsafe { xQueueReceiveFromISR(pool.free.0, (&raw mut index).cast(), &mut woken) } == 1 {
         transfer.buffer = pool.buffers[index].start().cast();
         transfer.buflen = FRAME_BYTES;
+    } else {
+        pool.lost.fetch_add(1, Ordering::Relaxed);
     }
     woken != 0
 }
@@ -143,6 +148,7 @@ impl Camera {
                 .collect::<Result<_, _>>()?,
             free: Queue::new()?,
             done: Queue::new()?,
+            lost: AtomicU32::new(0),
         };
         (0..BUFFERS).for_each(|i| pool.free.send(i));
         // From here on `drop` cleans up.
@@ -284,6 +290,11 @@ impl Camera {
             wait = Duration::ZERO;
         }
         frame
+    }
+
+    /// How many pictures had no buffer since the last call.
+    pub fn take_lost(&self) -> u32 {
+        self.pool.lost.swap(0, Ordering::Relaxed)
     }
 
     pub fn state(&self) -> String {
