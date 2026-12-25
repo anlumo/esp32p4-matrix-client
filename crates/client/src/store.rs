@@ -1,9 +1,10 @@
 //! Storage for matrix-sdk-crypto in the key-value store in flash.
 //!
 //! The layout follows the SDK's SQLite store. Keys are a table name and the
-//! columns to search by, separated by [`SEP`]; values are JSON.
+//! columns to search by, separated by [`SEP`]; values are packed JSON (pack.rs).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -27,6 +28,8 @@ use ruma::{DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, RoomId, Transact
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
+
+use crate::pack::{is_packed, pack, unpack};
 
 /// Occurs in no Matrix identifier and no base64.
 const SEP: char = '\0';
@@ -54,6 +57,8 @@ pub struct FlashCryptoStore {
     saving: Arc<tokio::sync::Mutex<()>>,
     /// Only this process uses the store, so its locks need not survive it.
     leases: Arc<Mutex<HashMap<String, Lease>>>,
+    /// The next number of a message key, see [`Numbered`].
+    next: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for FlashCryptoStore {
@@ -77,22 +82,123 @@ fn prefix(table: &str, columns: &[&str]) -> String {
 }
 
 fn json(value: &impl Serialize) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(value)?)
+    Ok(pack(&serde_json::to_vec(value)?))
+}
+
+fn read<T: DeserializeOwned>(value: &[u8]) -> Result<T> {
+    Ok(serde_json::from_slice(&unpack(value))?)
 }
 
 fn unpickle_inbound(value: &[u8]) -> Result<InboundGroupSession> {
-    let pickle: PickledInboundGroupSession = serde_json::from_slice(value)?;
+    let pickle: PickledInboundGroupSession = read(value)?;
     Ok(InboundGroupSession::from_pickle(pickle)?)
+}
+
+/// Message keys have a number in front that counts up, to know the oldest ones.
+#[derive(Serialize)]
+struct Numbered<'a> {
+    number: u32,
+    #[serde(flatten)]
+    pickle: &'a PickledInboundGroupSession,
+}
+
+/// 0 for those from before there were numbers.
+fn number(value: &[u8]) -> u32 {
+    let digits = value.strip_prefix(b"{\"number\":").unwrap_or_default();
+    let digits = digits.iter().take_while(|b| b.is_ascii_digit());
+    digits.fold(0, |n, b| n * 10 + u32::from(b - b'0'))
+}
+
+/// Without unpacking and reading all of it. Inside of a text the quotes would have
+/// backslashes.
+fn is_backed_up(value: &[u8]) -> bool {
+    let field = b"\"backed_up\":true";
+    value.windows(field.len()).any(|w| w == field)
 }
 
 impl FlashCryptoStore {
     pub fn new(kv: Arc<Kv>) -> Self {
+        let mut last = 0;
+        kv.visit(&prefix("inbound", &[]), |_, value| {
+            last = last.max(number(value));
+        });
         Self {
             kv,
             account: Default::default(),
             saving: Default::default(),
             leases: Default::default(),
+            next: Arc::new(AtomicU32::new(last + 1)),
         }
+    }
+
+    async fn put_inbound(&self, batch: &mut Batch, session: &InboundGroupSession) -> Result<()> {
+        let key = key(
+            "inbound",
+            &[session.room_id().as_str(), session.session_id()],
+        );
+        let mut known = None;
+        // One is enough, others can only have longer keys.
+        self.kv.visit(&key, |found, value| {
+            if found == key {
+                known = Some(number(value));
+            }
+        });
+        let next = || self.next.fetch_add(1, Ordering::Relaxed);
+        let numbered = Numbered {
+            number: known.unwrap_or_else(next),
+            pickle: &session.pickle().await,
+        };
+        batch.put_if_room(key, json(&numbered)?);
+        Ok(())
+    }
+
+    /// Entries from before there was packing take almost twice the space.
+    pub fn pack_old(&self) -> Result<()> {
+        let mut old = Vec::new();
+        self.kv.visit(&prefix("inbound", &[]), |key, value| {
+            if !is_packed(value) {
+                old.push(key.to_string());
+            }
+        });
+        for keys in old.chunks(32) {
+            let _saving = self.saving.try_lock();
+            if _saving.is_err() {
+                // It comes up again.
+                return Ok(());
+            }
+            let mut batch = Batch::default();
+            for key in keys {
+                if let Some(value) = self.kv.get(key) {
+                    batch.put_if_room(key.clone(), pack(&value));
+                }
+            }
+            self.write(batch)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the oldest message keys that are in the backup until the store is only
+    /// so full. Returns how many.
+    pub async fn delete_backed_up(&self, percent: usize) -> Result<usize> {
+        let _saving = self.saving.lock().await;
+        let mut keys = Vec::new();
+        self.kv.visit(&prefix("inbound", &[]), |key, value| {
+            if is_backed_up(value) {
+                keys.push((number(value), key.to_string()));
+            }
+        });
+        keys.sort();
+        let mut count = 0;
+        for keys in keys.chunks(32) {
+            if self.kv.percent() < percent {
+                break;
+            }
+            let mut batch = Batch::default();
+            keys.iter().for_each(|(_, key)| batch.delete(key));
+            self.write(batch)?;
+            count += keys.len();
+        }
+        Ok(count)
     }
 
     fn write(&self, batch: Batch) -> Result<()> {
@@ -101,12 +207,12 @@ impl FlashCryptoStore {
 
     fn load<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let value = self.kv.get(key);
-        Ok(value.map(|v| serde_json::from_slice(&v)).transpose()?)
+        value.map(|v| read(&v)).transpose()
     }
 
     fn load_all<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
         let rows = self.kv.scan(prefix).into_iter();
-        rows.map(|(_, v)| Ok(serde_json::from_slice(&v)?)).collect()
+        rows.map(|(_, v)| read(&v)).collect()
     }
 
     fn inbound(&self, prefix: &str) -> Result<Vec<InboundGroupSession>> {
@@ -117,12 +223,6 @@ impl FlashCryptoStore {
     fn get_static_account(&self) -> Option<StaticAccountData> {
         self.account.lock().unwrap().clone()
     }
-}
-
-async fn put_inbound(batch: &mut Batch, session: &InboundGroupSession) -> Result<()> {
-    let columns = [session.room_id().as_str(), session.session_id()];
-    batch.put(key("inbound", &columns), json(&session.pickle().await)?);
-    Ok(())
 }
 
 #[async_trait]
@@ -181,7 +281,7 @@ impl CryptoStore for FlashCryptoStore {
             batch.put(key("session", &columns), json(&session.pickle().await)?);
         }
         for session in &changes.inbound_group_sessions {
-            put_inbound(&mut batch, session).await?;
+            self.put_inbound(&mut batch, session).await?;
         }
         for session in changes.outbound_group_sessions {
             let columns = [session.room_id().as_str()];
@@ -365,10 +465,14 @@ impl CryptoStore for FlashCryptoStore {
         _backup_version: &str,
         limit: usize,
     ) -> Result<Vec<InboundGroupSession>> {
-        let mut sessions = self.inbound(&prefix("inbound", &[]))?;
-        sessions.retain(|s| !s.backed_up());
-        sessions.truncate(limit);
-        Ok(sessions)
+        // There can be thousands, and after each new key this is asked.
+        let mut waiting = Vec::new();
+        self.kv.visit(&prefix("inbound", &[]), |_, value| {
+            if waiting.len() < limit && !is_backed_up(value) {
+                waiting.push(value.to_vec());
+            }
+        });
+        waiting.iter().map(|v| unpickle_inbound(v)).collect()
     }
 
     async fn mark_inbound_group_sessions_as_backed_up(
@@ -381,7 +485,7 @@ impl CryptoStore for FlashCryptoStore {
         for (room, session) in room_and_session_ids {
             if let Some(session) = self.get_inbound_group_session(room, session).await? {
                 session.mark_as_backed_up();
-                put_inbound(&mut batch, &session).await?;
+                self.put_inbound(&mut batch, &session).await?;
             }
         }
         self.write(batch)
@@ -392,7 +496,7 @@ impl CryptoStore for FlashCryptoStore {
         let mut batch = Batch::default();
         for session in self.inbound(&prefix("inbound", &[]))? {
             session.reset_backup_state();
-            put_inbound(&mut batch, &session).await?;
+            self.put_inbound(&mut batch, &session).await?;
         }
         self.write(batch)
     }
@@ -623,6 +727,7 @@ impl CryptoStore for FlashCryptoStore {
 // The macros ask for features of the SDK as if they were ours.
 #[allow(unexpected_cfgs)]
 mod tests {
+    use matrix_sdk_crypto::vodozemac::Ed25519PublicKey;
     use matrix_sdk_crypto::{cryptostore_integration_tests, cryptostore_integration_tests_time};
     use p4m_core::kv::MemoryFlash;
 
@@ -641,6 +746,72 @@ mod tests {
             .or_insert_with(|| MemoryFlash::new(8 << 20));
         let kv = Kv::open(Box::new(flash.clone())).unwrap();
         FlashCryptoStore::new(Arc::new(kv))
+    }
+
+    /// Values from before they were packed and numbered.
+    #[tokio::test]
+    async fn older_message_keys_are_read_and_packed() {
+        use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, SessionConfig};
+        let store = get_store("older", None, true).await;
+        let config = SessionConfig::version_1();
+        let room = RoomId::parse("!a:b").unwrap();
+        let sender = Curve25519PublicKey::from_bytes([1; 32]);
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let key = GroupSession::new(config).session_key();
+            let algorithm = matrix_sdk_crypto::types::EventEncryptionAlgorithm::MegolmV1AesSha2;
+            let (signing, data) = (
+                Ed25519PublicKey::from_slice(&[0; 32]).unwrap(),
+                Default::default(),
+            );
+            let session = InboundGroupSession::new(
+                sender, signing, &room, &key, data, None, algorithm, None, false,
+            );
+            let session = session.unwrap();
+            ids.push(session.session_id().to_string());
+            let mut batch = Batch::default();
+            let name = key_of(&room, &session);
+            if i < 39 {
+                batch.put(name, serde_json::to_vec(&session.pickle().await).unwrap());
+            } else {
+                store.put_inbound(&mut batch, &session).await.unwrap();
+            }
+            store.write(batch).unwrap();
+        }
+        let before = store.kv.used();
+        store.pack_old().unwrap();
+        assert!(
+            store.kv.used() < before * 7 / 10,
+            "{} of {before}",
+            store.kv.used()
+        );
+        let mut packed = 0;
+        store.kv.visit("inbound", |_, value| {
+            packed += usize::from(is_packed(value))
+        });
+        assert_eq!(packed, 40);
+        for id in &ids {
+            let session = store.get_inbound_group_session(&room, id).await.unwrap();
+            assert_eq!(session.unwrap().session_id(), id);
+        }
+        // They are older than the numbered one, also after a change.
+        let changed = store
+            .get_inbound_group_session(&room, &ids[0])
+            .await
+            .unwrap();
+        store
+            .save_inbound_group_sessions(vec![changed.unwrap()], None)
+            .await
+            .unwrap();
+        let of = |id: &str| number(&store.kv.get(&key("inbound", &["!a:b", id])).unwrap());
+        assert_eq!((of(&ids[0]), of(&ids[1]), of(&ids[39])), (0, 0, 1));
+        // The numbers go on after a restart.
+        let again = FlashCryptoStore::new(store.kv.clone());
+        assert_eq!(again.next.load(Ordering::Relaxed), 2);
+    }
+
+    fn key_of(room: &RoomId, session: &InboundGroupSession) -> String {
+        key("inbound", &[room.as_str(), session.session_id()])
     }
 
     cryptostore_integration_tests!();

@@ -13,6 +13,7 @@ use p4m_client::pc::http;
 use p4m_client::room::{Body, SendState};
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::{Kv, MemoryFlash};
+use ruma::api::client::backup::{delete_backup_version, get_latest_backup_info};
 use ruma::api::client::membership::invite_user;
 use ruma::api::client::room::create_room;
 use ruma::api::client::state::send_state_event;
@@ -617,4 +618,110 @@ fn a_chat_is_started_once() {
     anna.leave(&id).unwrap();
     anna.logout().unwrap();
     uli.logout().unwrap();
+}
+
+/// Fill the store with keys of nobody up to so many percent, and return how many.
+fn fill(client: &Client, percent: usize, backed_up: bool) -> usize {
+    let nowhere = RoomId::parse("!nowhere:p4m.test").unwrap();
+    let mut count = 0;
+    while client.fullness() < percent && client.unsaved_keys() == 0 {
+        client.import_made_up_keys(&nowhere, 50, backed_up).unwrap();
+        count += 50;
+    }
+    count
+}
+
+/// Without a backup no key may be deleted. The login and all messages go on, only new
+/// keys do not survive a restart.
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_full_store_does_not_stop_anything() {
+    let (user, friend) = (new_account("full"), new_account("friend"));
+    let (display, flash) = login_with(&user, &user);
+    let (anna, _) = login_with(&friend, &friend);
+    let id = room(&anna, &display, true);
+    anna.send_text(&id, "before").unwrap();
+    sync_until_texts(&display, &id, &["before"]);
+
+    let count = fill(&display, Kv::LIMIT, false);
+    println!("full with {count} made-up sessions");
+    display.import_made_up_keys(&id, 50, false).unwrap();
+    assert!(display.unsaved_keys() > 0 && display.needs_room());
+    let keys = display.key_counts().unwrap();
+    display.make_room().unwrap();
+    assert!(!display.needs_room(), "not again and again");
+    assert_eq!(display.key_counts().unwrap(), keys, "nothing is deleted");
+
+    // New sessions in both directions.
+    let other = room(&anna, &display, true);
+    anna.send_text(&other, "to the full one").unwrap();
+    sync_until_texts(&display, &other, &["to the full one"]);
+    display.send_text(&other, "from the full one").unwrap();
+    sync_until_texts(&anna, &other, &["to the full one", "from the full one"]);
+    assert!(display.fullness() < 80);
+
+    drop(display);
+    let display = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    display.sync(NO_WAIT).unwrap();
+    sync_until_texts(&display, &id, &["before"]);
+    let lost = "Undecryptable";
+    sync_until_texts(&display, &other, &[lost, lost]);
+    display.send_text(&other, "still here").unwrap();
+    let all = ["to the full one", "from the full one", "still here"];
+    sync_until_texts(&anna, &other, &all);
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn old_keys_make_room_and_come_back_from_the_backup() {
+    let (user, friend) = (new_account("tidy"), new_account("pal"));
+    let (display, flash) = login_with(&user, &user);
+    let (anna, _) = login_with(&friend, &friend);
+    display.create_identity().unwrap();
+    display.create_recovery().unwrap();
+    let id = room(&anna, &display, true);
+    // Only here, and older than all others.
+    let nowhere = RoomId::parse("!nowhere:p4m.test").unwrap();
+    display.import_made_up_keys(&nowhere, 7, false).unwrap();
+    anna.send_text(&id, "old").unwrap();
+    sync_until_texts(&display, &id, &["old"]);
+    assert_eq!(back_up(&display), 8, "with the 7");
+    display.import_made_up_keys(&nowhere, 7, false).unwrap();
+
+    let count = fill(&display, 60, true);
+    println!("60 % with {count} made-up sessions");
+    let (total, backed_up) = display.key_counts().unwrap();
+    assert_eq!(total - backed_up, 7);
+    assert!(display.needs_room());
+    display.make_room().unwrap();
+    let (left, left_backed_up) = display.key_counts().unwrap();
+    println!("{total} sessions, {left} after making room");
+    assert!(left < total && !display.needs_room());
+    assert_eq!(left - left_backed_up, 7, "nobody else has these");
+    assert!((40..=45).contains(&display.fullness()));
+
+    // The key of the old message was among the first ones to go.
+    drop(display);
+    let display = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    display.sync(NO_WAIT).unwrap();
+    sync_until_texts(&display, &id, &["Undecryptable"]);
+    assert!(display.misses_keys() && display.fetch_missing_keys().unwrap());
+    assert_eq!(texts(&display, &id), ["old"]);
+
+    // Somebody deletes the backup: then our copies are the only ones.
+    let info = get_latest_backup_info::v3::Request::new();
+    let version = display.api().call(info).unwrap().version;
+    fill(&display, 62, true);
+    let before = display.key_counts().unwrap();
+    let request = delete_backup_version::v3::Request::new(version);
+    display.api().call(request).unwrap();
+    display.make_room().unwrap();
+    assert_eq!(display.key_counts().unwrap(), before);
+}
+
+/// Upload the new keys. Returns how many are in the backup.
+fn back_up(display: &Client) -> u64 {
+    display.back_up_keys().unwrap();
+    let info = get_latest_backup_info::v3::Request::new();
+    display.api().call(info).unwrap().count.into()
 }

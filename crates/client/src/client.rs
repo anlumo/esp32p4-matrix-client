@@ -108,7 +108,8 @@ pub struct RoomInfo {
 
 pub struct Client {
     pub(crate) api: Api,
-    kv: Arc<Kv>,
+    pub(crate) kv: Arc<Kv>,
+    pub(crate) store: FlashCryptoStore,
     pub(crate) user: OwnedUserId,
     pub(crate) device: OwnedDeviceId,
     pub(crate) machine: OlmMachine,
@@ -200,8 +201,9 @@ impl Client {
             .enable_time()
             .build()
             .map_err(internal)?;
+        let store = FlashCryptoStore::new(kv.clone());
         let machine = OlmMachineBuilder::new(&session.user, &session.device)
-            .with_crypto_store(FlashCryptoStore::new(kv.clone()))
+            .with_crypto_store(store.clone())
             .build();
         let machine = runtime.block_on(machine).map_err(internal)?;
         // The first sync after a start does not say whose devices changed.
@@ -212,6 +214,7 @@ impl Client {
         Ok(Self {
             api: api.with_token(Some(session.token)),
             kv,
+            store,
             user: session.user,
             device: session.device,
             machine,

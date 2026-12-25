@@ -109,7 +109,7 @@ enum Command {
     Recover(String),
     Search(String),
     StartChat(String),
-    /// Exchange message keys with the backup.
+    /// Exchange message keys with the backup, and delete old ones if they fill the store.
     ExchangeKeys,
     Decline(p4m_rtc::ring::Call),
     Logout,
@@ -144,6 +144,8 @@ struct Shared {
     outbox: Sender<Outbox>,
     /// `Command::ExchangeKeys` is on its way.
     exchanging: AtomicBool,
+    /// The user knows that new message keys do not fit into the store.
+    told_full: AtomicBool,
     /// What the screens know already.
     reported: Mutex<(Option<(Trust, bool)>, Option<Verification>)>,
     calls: Arc<Calls>,
@@ -170,6 +172,7 @@ impl Matrix {
             commands,
             outbox,
             exchanging: Default::default(),
+            told_full: Default::default(),
             reported: Default::default(),
             calls: Calls::new(host.clone()),
             pictures: Loader::new(host.clone()),
@@ -370,6 +373,7 @@ impl Shared {
         let client = Arc::new(client);
         *self.client.lock().unwrap() = Some(client.clone());
         *self.reported.lock().unwrap() = Default::default();
+        self.told_full.store(false, Ordering::Relaxed);
         self.host.report(Update::LoggedIn);
         let shared = self.clone();
         self.host
@@ -420,7 +424,7 @@ impl Shared {
     }
 
     fn exchange_keys(&self, client: &Client) {
-        if (client.misses_keys() || client.has_new_keys())
+        if (client.misses_keys() || client.has_new_keys() || client.needs_room())
             && !self.exchanging.swap(true, Ordering::Relaxed)
         {
             let _ = self.commands.send(Command::ExchangeKeys);
@@ -680,6 +684,17 @@ impl Worker {
                     // Whatever is left has to wait for the other commands.
                     Ok(()) => self.shared.exchange_keys(&client),
                     Err(e) => warn!("backup of the message keys: {e}"),
+                }
+                if client.needs_room()
+                    && let Err(e) = client.make_room()
+                {
+                    warn!("making room for message keys: {e}");
+                }
+                if client.unsaved_keys() > 0 && !self.shared.told_full.swap(true, Ordering::Relaxed)
+                {
+                    warn!("{} message keys are not stored", client.unsaved_keys());
+                    let text = "Speicher voll. Mit einer Sicherung der Schlüssel wird Platz frei.";
+                    host.report(Update::Failed(text.into()));
                 }
                 (Ok(()), "")
             }
