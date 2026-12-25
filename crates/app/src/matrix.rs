@@ -13,12 +13,16 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use p4m_client::api::{CERTIFICATE, Error, Http, ServerError};
 use p4m_client::client::Client;
+use p4m_client::media::PictureError;
+use p4m_client::room::Image;
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::Kv;
+use p4m_core::picture::JpegUnit;
 use p4m_livekit::run::Net;
 use ruma::{OwnedRoomId, RoomId, UserId};
 
 use crate::calls::{Calls, Hearing, Speaking, View};
+use crate::pictures::{Loader, Picture};
 
 /// How long the server may hold a request for news.
 const POLL: Duration = Duration::from_secs(30);
@@ -38,6 +42,10 @@ pub trait Host: Send + Sync + 'static {
     fn converse(&self, hearing: Hearing, speaking: Speaking);
     /// Begin or stop to ring ([`p4m_sound::tones::Tone::Ring`]).
     fn ring(&self, on: bool);
+    /// A decoder for JPEGs that is faster than the software.
+    fn jpeg_unit(&self) -> Option<Arc<dyn JpegUnit>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +74,12 @@ pub enum Update {
     /// People that were searched for: user ID and name.
     People(Result<Vec<(String, String)>, String>),
     ChatStarted(OwnedRoomId),
+    /// The result of [`Matrix::load_picture`].
+    Picture {
+        key: String,
+        large: bool,
+        picture: Result<Picture, Arc<PictureError>>,
+    },
     /// Something about the call is different; `None` when there is none any more.
     Call(Option<View>),
     /// The login is gone, for a reason if the user did not ask for it.
@@ -133,6 +147,7 @@ struct Shared {
     /// What the screens know already.
     reported: Mutex<(Option<(Trust, bool)>, Option<Verification>)>,
     calls: Arc<Calls>,
+    pictures: Arc<Loader>,
 }
 
 /// The screens' side of the Matrix tasks.
@@ -157,6 +172,7 @@ impl Matrix {
             exchanging: Default::default(),
             reported: Default::default(),
             calls: Calls::new(host.clone()),
+            pictures: Loader::new(host.clone()),
         });
         let worker = Worker {
             shared: shared.clone(),
@@ -235,6 +251,19 @@ impl Matrix {
             transaction,
             text,
         });
+    }
+
+    /// Load and decode a picture in a task of its own, the latest one first. The key
+    /// comes back with [`Update::Picture`].
+    pub fn load_picture(&self, key: String, image: Image, large: bool) {
+        if let Some(client) = self.client() {
+            self.shared.pictures.load(client, key, image, large);
+        }
+    }
+
+    /// Nobody looks at the pictures any more that wait to be loaded.
+    pub fn forget_pictures(&self) {
+        self.shared.pictures.clear();
     }
 
     pub fn load_older(&self, room: &OwnedRoomId) {

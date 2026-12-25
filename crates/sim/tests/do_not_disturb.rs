@@ -5,11 +5,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use p4m_sim::Sim;
-use p4m_ui::slint::{Color, ComponentHandle, ModelRc, VecModel};
+use p4m_ui::slint::{Color, ComponentHandle, Image, ModelRc, SharedPixelBuffer, VecModel};
 use p4m_ui::{
     App, Backlight, Call, CallStep, Chat, DoNotDisturb, KeyboardInput, Login, MessageRow, Nav,
-    Network, Page, People, Person, Picture, RoomRow, TrustLevel, Verify, VerifyStep, Volume, Wifi,
-    WifiStep,
+    Network, Page, People, Person, Picture, PictureState, RoomRow, TrustLevel, Verify, VerifyStep,
+    Viewer, Volume, Wifi, WifiStep,
 };
 
 /// `StatusArea` in crates/ui/ui/status.slint.
@@ -164,7 +164,7 @@ fn call(sim: &Sim, step: CallStep) {
     call.set_step(step);
 }
 
-const PAGES: [(&str, Open); 36] = [
+const PAGES: [(&str, Open); 38] = [
     ("call-incoming", |sim| call(sim, CallStep::Incoming)),
     ("call-calling", |sim| call(sim, CallStep::Calling)),
     ("call-waiting", |sim| call(sim, CallStep::Waiting)),
@@ -214,6 +214,25 @@ const PAGES: [(&str, Open); 36] = [
         chat.set_room("1".into());
         chat.set_invited(true);
     }),
+    // As wide as they get.
+    ("chat-picture", |sim| {
+        chat(sim).set_room("1".into());
+        let viewer = sim.app.global::<Viewer>();
+        let white = p4m_ui::slint::Rgb8Pixel::new(255, 255, 255);
+        let (width, height) = p4m_app::pictures::LARGE;
+        let mut pixels = SharedPixelBuffer::new(width, height);
+        pixels.make_mut_slice().fill(white);
+        viewer.set_pixels(Image::from_rgb8(pixels));
+        viewer.set_state(PictureState::Ready);
+        viewer.set_shown(true);
+    }),
+    ("chat-picture-failed", |sim| {
+        chat(sim).set_room("1".into());
+        let viewer = sim.app.global::<Viewer>();
+        viewer.set_hint("Dieses Bildformat kann das Gerät nicht anzeigen".into());
+        viewer.set_state(PictureState::Failed);
+        viewer.set_shown(true);
+    }),
     ("menu", |sim| {
         chat(sim);
         let verify = sim.app.global::<Verify>();
@@ -262,6 +281,7 @@ fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
         sim.app.global::<Nav>().set_page(Page::Login);
         sim.app.global::<Call>().set_step(CallStep::None);
         sim.app.global::<Call>().set_in_room(0);
+        sim.app.global::<Viewer>().set_shown(false);
         sim.update();
         open(sim);
         sim.app.global::<DoNotDisturb>().set_on(false);

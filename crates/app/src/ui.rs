@@ -12,12 +12,13 @@ use p4m_core::{clock, sas};
 use p4m_ui::slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
 use p4m_ui::{
     App, Call, Chat, Login, MessageRow, Nav, Page, People, Person, Picture, RoomRow, TrustLevel,
-    Verify, VerifyStep,
+    Verify, VerifyStep, Viewer,
 };
 use ruma::{OwnedRoomId, RoomId};
 
 use crate::call_ui::CallUi;
 use crate::matrix::{Matrix, Update};
+use crate::picture_ui::PictureUi;
 
 /// A room with fewer messages than this loads older ones when it is opened.
 const ENOUGH: usize = 15;
@@ -47,6 +48,7 @@ pub struct Ui {
     read: RefCell<String>,
     failure: Timer,
     call: Rc<CallUi>,
+    pictures: Rc<PictureUi>,
 }
 
 impl Ui {
@@ -55,6 +57,7 @@ impl Ui {
         let ui = Rc::new(Self {
             app: app.as_weak(),
             call: CallUi::new(app, matrix.clone()),
+            pictures: PictureUi::new(app, matrix.clone()),
             matrix,
             rooms: Default::default(),
             messages: Default::default(),
@@ -128,6 +131,7 @@ impl Ui {
         });
         ui.connect_verify(app);
         ui.connect_people(app);
+        ui.connect_pictures(app);
         ui
     }
 
@@ -182,6 +186,23 @@ impl Ui {
         page.on_search(move |text| to.matrix.search(text.into()));
         let to = self.clone();
         page.on_start(move |user| to.matrix.start_chat(user.into()));
+    }
+
+    fn connect_pictures(self: &Rc<Self>, app: &App) {
+        let to = self.clone();
+        app.global::<Chat>().on_picture_seen(move |key| {
+            if let Some(room) = &*to.open.borrow() {
+                to.pictures.seen(room, &key);
+            }
+            to.show_room();
+        });
+        let to = self.clone();
+        app.global::<Viewer>().on_open(move |key| {
+            if let Some(room) = &*to.open.borrow() {
+                to.pictures.open(room, &key);
+            }
+            to.show_room();
+        });
     }
 
     fn show_verification(&self, app: &App, verification: Verification) {
@@ -326,6 +347,16 @@ impl Ui {
                     self.show_all();
                 }
             }
+            Update::Picture {
+                key,
+                large,
+                picture,
+            } => {
+                self.pictures.loaded(&key, large, picture);
+                if !large {
+                    self.show_room();
+                }
+            }
             Update::Call(view) => {
                 self.call.update(view);
                 self.show_room();
@@ -335,6 +366,7 @@ impl Ui {
                 chat.set_loaded(false);
                 chat.set_online(true);
                 self.open_room(None);
+                self.pictures.clear();
                 self.rooms.set_vec(Vec::new());
                 login.set_busy(false);
                 login.set_error(reason.unwrap_or_default().into());
@@ -378,6 +410,7 @@ impl Ui {
         *self.open.borrow_mut() = room;
         self.loading_older.set(false);
         self.read.borrow_mut().clear();
+        self.pictures.leave_room();
         self.messages.set_vec(Vec::new());
         self.show_room();
         if self.messages.row_count() < ENOUGH && chat.get_has_older() {
@@ -409,7 +442,7 @@ impl Ui {
                 chat.set_invited(room.invited);
                 chat.set_has_older(room.older.is_some());
                 chat.set_loading_older(self.loading_older.get());
-                replace(&self.messages, message_rows(client, room, now_ms()));
+                replace(&self.messages, self.message_rows(client, room, now_ms()));
                 chat.set_grows_upwards(false);
                 let callers = p4m_rtc::member::members(room, now_ms());
                 app.global::<Call>().set_in_room(callers.len() as i32);
@@ -430,6 +463,68 @@ impl Ui {
     fn unread(&self, room: &Room) -> bool {
         let newest = room.messages().last().map_or("", |m| &m.id);
         room.unread > 0 && self.read.replace(newest.into()) != newest
+    }
+
+    fn message_rows(&self, client: &Client, room: &Room, now: u64) -> Vec<MessageRow> {
+        let own = client.user().as_str();
+        let mut before: Option<&Message> = None;
+        let mut rows = Vec::with_capacity(room.messages().len());
+        for message in room.messages() {
+            rows.push(self.message_row(own, room, before, message, now));
+            before = Some(message);
+        }
+        rows
+    }
+
+    fn message_row(
+        &self,
+        own: &str,
+        room: &Room,
+        before: Option<&Message>,
+        message: &Message,
+        now: u64,
+    ) -> MessageRow {
+        let new_day = before.is_none_or(|b| !clock::same_day(b.time, message.time));
+        let is_own = message.sender == own;
+        let sender = room.member_name(&message.sender);
+        let same_sender = before.is_some_and(|b| b.sender == message.sender);
+        MessageRow {
+            transaction: match message.state {
+                SendState::Failed => message.transaction.as_deref().unwrap_or("").into(),
+                _ => SharedString::new(),
+            },
+            day: if new_day {
+                clock::day_text(message.time, now).into()
+            } else {
+                SharedString::new()
+            },
+            sender: if is_own || same_sender && !new_day {
+                SharedString::new()
+            } else {
+                sender.into()
+            },
+            text: match &message.body {
+                Body::Image(image) => image.caption.as_deref().unwrap_or("").into(),
+                body => body_text(body, sender).into(),
+            },
+            picture: self.pictures.row(message),
+            note: match message.state {
+                SendState::Sending => "wird gesendet…".into(),
+                SendState::Failed => {
+                    format!("nicht gesendet · {}", clock::time_text(message.time)).into()
+                }
+                SendState::Sent if message.edited => {
+                    format!("bearbeitet · {}", clock::time_text(message.time)).into()
+                }
+                SendState::Sent => clock::time_text(message.time).into(),
+            },
+            own: is_own,
+            quiet: !matches!(
+                message.body,
+                Body::Text(_) | Body::Emote(_) | Body::Image(_)
+            ),
+            failed: message.state == SendState::Failed,
+        }
     }
 }
 
@@ -484,6 +579,10 @@ fn body_text(body: &Body, sender: &str) -> String {
     match body {
         Body::Text(text) | Body::Notice(text) => text.clone(),
         Body::Emote(text) => format!("* {sender} {text}"),
+        Body::Image(image) => match &image.caption {
+            Some(caption) => format!("Bild: {caption}"),
+            None => format!("Bild: {}", image.name),
+        },
         Body::Attachment { kind, name } => {
             let kind = match &**kind {
                 "m.image" => "Bild",
@@ -522,50 +621,6 @@ fn room_row(room: &RoomInfo, own: &str, now: u64) -> RoomRow {
         unread: room.unread.min(1000) as i32,
         invited: room.invited,
     }
-}
-
-fn message_rows(client: &Client, room: &Room, now: u64) -> Vec<MessageRow> {
-    let own = client.user().as_str();
-    let mut before: Option<&Message> = None;
-    let mut rows = Vec::with_capacity(room.messages().len());
-    for message in room.messages() {
-        let new_day = before.is_none_or(|b| !clock::same_day(b.time, message.time));
-        let is_own = message.sender == own;
-        let sender = room.member_name(&message.sender);
-        let same_sender = before.is_some_and(|b| b.sender == message.sender);
-        rows.push(MessageRow {
-            transaction: match message.state {
-                SendState::Failed => message.transaction.as_deref().unwrap_or("").into(),
-                _ => SharedString::new(),
-            },
-            day: if new_day {
-                clock::day_text(message.time, now).into()
-            } else {
-                SharedString::new()
-            },
-            sender: if is_own || same_sender && !new_day {
-                SharedString::new()
-            } else {
-                sender.into()
-            },
-            text: body_text(&message.body, sender).into(),
-            note: match message.state {
-                SendState::Sending => "wird gesendet…".into(),
-                SendState::Failed => {
-                    format!("nicht gesendet · {}", clock::time_text(message.time)).into()
-                }
-                SendState::Sent if message.edited => {
-                    format!("bearbeitet · {}", clock::time_text(message.time)).into()
-                }
-                SendState::Sent => clock::time_text(message.time).into(),
-            },
-            own: is_own,
-            quiet: !matches!(message.body, Body::Text(_) | Body::Emote(_)),
-            failed: message.state == SendState::Failed,
-        });
-        before = Some(message);
-    }
-    rows
 }
 
 #[cfg(test)]
