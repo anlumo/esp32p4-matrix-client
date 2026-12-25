@@ -12,15 +12,23 @@
                                        4, 8, 12 or 16 for the clip (8 is 352x640),
                                        up to 9 for the preview (4 is 180x320)
   remote.py <ip> camera <command>      `bitrate <kbit/s>` or `key`, while a video runs
+  remote.py <ip> decode <core> <file.ivf>...
+                                       how long VP8 takes, and whether the pictures are
+                                       those of ffmpeg
+  remote.py <ip> play <file.ivf> <core> <x> <y> <w> <h> <seconds> <own>
+                                       show it in that part of the screen; own: so many
+                                       test pictures per second as preview and for the
+                                       encoder
 
 The camera shows a private room: do not put its pictures into the repository.
-Needs Pillow for `shot`, and ffmpeg for `photo`.
+Needs Pillow for `shot`, and ffmpeg for `photo` and `decode`.
 """
 import socket
 import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 W, H = 1280, 720
@@ -96,6 +104,31 @@ class Board:
                 else:
                     break
 
+    def ask(self, command, data=b""):
+        """For `audio` and `video`."""
+        self.s.settimeout(900)
+        self.send(command)
+        self.s.sendall(data)
+        head = b""
+        while not head.endswith(b"\n"):
+            head += self.receive(1)
+        return self.receive(int(head.split()[1])).decode()
+
+    def load(self, path):
+        data = Path(path).read_bytes()
+        self.ask(f"video load {len(data)}", data)
+
+    def decode(self, core, *paths):
+        for path in paths:
+            self.load(path)
+            text = self.ask(f"video bench {core}").strip()
+            same = f"checksum {checksum(path):08x};" in text
+            print(f"{Path(path).name}: {text}\n  {'the same pictures as ffmpeg' if same else 'OTHER PICTURES THAN FFMPEG'}", flush=True)
+
+    def play(self, path, *numbers):
+        self.load(path)
+        print(self.ask("video play " + " ".join(numbers)))
+
     def drag(self, x0, y0, x1, y1, ms=300):
         steps = max(2, int(ms) // 15)
         for i in range(steps + 1):
@@ -130,6 +163,27 @@ class Board:
             else:
                 sys.exit(f"no key for {c!r}")
 
+def checksum(path):
+    """Of all pictures as ffmpeg decodes them, packed as for the PPA (`write_packed`)."""
+    probe = "ffprobe -v error -show_entries stream=width,height -of csv=p=0".split()
+    w, h = map(int, subprocess.run([*probe, path], capture_output=True, text=True, check=True).stdout.split(","))
+    ffmpeg = ["ffmpeg", "-v", "fatal", "-c:v", "vp8", "-i", path]
+    ffmpeg += "-fps_mode passthrough -pix_fmt yuv420p -f rawvideo -".split()
+    raw = subprocess.run(ffmpeg, capture_output=True, check=True).stdout
+    crc = 0
+    for at in range(0, len(raw), w * h * 3 // 2):
+        y = raw[at : at + w * h]
+        chroma = raw[at + w * h : at + w * h * 3 // 2]
+        packed = bytearray(w * h * 3 // 2)
+        packed[1::3], packed[2::3] = y[0::2], y[1::2]
+        both = bytearray(w * h // 2)
+        for row in range(h):
+            start = (row // 2 + row % 2 * (h // 2)) * (w // 2)
+            both[row * (w // 2) : (row + 1) * (w // 2)] = chroma[start : start + w // 2]
+        packed[0::3] = both
+        crc = zlib.crc32(packed, crc)
+    return crc
+
 
 if __name__ == "__main__":
     if len(sys.argv) < 4:
@@ -139,7 +193,7 @@ if __name__ == "__main__":
         board.send(f"get {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
-    elif what in ("shot", "type", "photo", "video"):
+    elif what in ("shot", "type", "photo", "video", "decode", "play"):
         getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))
