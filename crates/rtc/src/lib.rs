@@ -5,6 +5,8 @@
 //! caller's task and says when it wants to be called again:
 //!
 //! - [`presence::Presence`] puts this device into the call and keeps it there.
+//! - [`keys::MediaKeys`] exchanges the media keys. It can wait long for other servers,
+//!   so give it another task than the presence, which must not be late.
 //! - [`transport`] finds the LiveKit server and gets the token for it.
 //!
 //! This is Element Call's mode `compatibility`: memberships are state events. In its
@@ -12,6 +14,7 @@
 //! [`member`] and the [`presence::Server`] would have to learn that, and the type of
 //! the event with the keys depends on it.
 
+pub mod keys;
 pub mod member;
 pub mod presence;
 pub mod transport;
