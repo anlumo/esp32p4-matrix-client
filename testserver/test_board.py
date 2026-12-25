@@ -2,7 +2,8 @@
 """Calls between the board and Element Web. Reserve the board first (tools/board.sh). It
 runs a test build and is logged in to the test server.
 
-  test_board.py <ip> long [minutes]    a call from each side, with measurements
+  test_board.py <ip> long [minutes [element|board]]
+                                       a call from each side or one, with measurements
   test_board.py <ip> faults            what can go wrong
   test_board.py <ip> redraw            a call while the whole screen changes all the time
 
@@ -134,7 +135,9 @@ def main():
             anna.open(chat)
             if what == "long":
                 minutes = float(sys.argv[3]) if len(sys.argv) > 3 else 10
-                for start in (element_calls, board_calls):
+                sides = {"element": element_calls, "board": board_calls}
+                for side in sys.argv[4:] or sides:
+                    start = sides[side]
                     start(anna, display, chat, user)
                     long_call(anna, display, minutes)
                     end(anna, display, chat)
@@ -234,6 +237,8 @@ def long_call(anna, display, minutes):
                   f"        {display.call('load')}\n"
                   f"        {display.call('sound')}\n"
                   f"        Element: {anna.call_frame.evaluate(DELAY)}", flush=True)
+    if count % 6 in (3, 4, 5):
+        display.tap(BADGE)
     last = ours(anna)
     assert last, "our tone is gone"
     made_up = (last["concealed"] - first["concealed"]) / (last["samples"] - first["samples"])
@@ -262,15 +267,24 @@ def redraw(anna, display):
 
 
 def microphone(anna, display):
-    """What the microphones really hear arrives too. Only its energy is looked at."""
-    display.call("tone 0")
-    anna.page.wait_for_timeout(2_000)
+    """What the microphones really hear arrives too, and nothing when they are muted. The
+    numbers are not the same: WebRTC seems to count the peaks, the board the average."""
     energy = lambda: sum(s["energy"] for s in anna.call_frame.evaluate(RECEIVED))  # noqa: E731
+    display.call("tone 0")
+    anna.page.wait_for_timeout(3_000)
+    display.call("energy")
+    before = energy()
+    anna.page.wait_for_timeout(20_000)
+    ours, theirs = float(display.call("energy")), energy() - before
+    display.call("mute 1")
+    anna.page.wait_for_timeout(2_000)
     before = energy()
     anna.page.wait_for_timeout(5_000)
-    after, level = energy(), display.call("hear").split()[2]
+    muted = energy() - before
+    display.call("mute 0")
     display.call(f"tone {PITCH}")
-    return f"at {level} dB: energy +{after - before:.6f} in 5 s"
+    anna.page.wait_for_timeout(1_000)
+    return f"energy in 20 s: {ours:.3g} here, {theirs:.3g} in Element; muted {muted:.3g} in 5 s"
 
 
 def end(anna, display, chat):

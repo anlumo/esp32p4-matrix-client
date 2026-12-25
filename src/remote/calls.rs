@@ -7,6 +7,7 @@
 //! - `offline SECONDS`: leave the WiFi for so long
 //! - `hear`: how loud the loudest 10 ms of the last 2 seconds are that the loudspeaker
 //!   got, how much of that is a tone of 400 Hz, and what the microphone hears in dB
+//! - `energy`: of our voice since the last time, a loud second is 1
 //! - `crypto BYTES`: how long the encryption of packets of this size takes
 //! - `gaps`: buffers of 5 ms that came too late so far, for the loudspeaker and from the
 //!   microphones; the free memory
@@ -36,6 +37,8 @@ static TONE: AtomicU32 = AtomicU32::new(0);
 static SAMPLE: AtomicU32 = AtomicU32::new(0);
 /// What was played last, at the rate of our voice, while that is on.
 static LOOP: Mutex<Option<[i16; VOICE_STEP]>> = Mutex::new(None);
+/// Of our voice; 1 is the loudest sound for a second.
+static ENERGY: Mutex<f32> = Mutex::new(0.0);
 /// Of the microphone, in -dB.
 static QUIET: AtomicU32 = AtomicU32::new(120);
 
@@ -48,6 +51,8 @@ pub fn heard(play: &[i16; STEP]) {
 }
 
 pub fn voice(voice: &[i16; VOICE_STEP]) -> [i16; VOICE_STEP] {
+    let square = |&sample: &i16| (f32::from(sample) / 32767.0).powi(2);
+    *ENERGY.lock().unwrap() += voice.iter().map(square).sum::<f32>() / VOICE_RATE as f32;
     QUIET.store(-level(voice) as u32, Ordering::Relaxed);
     if let Some(last) = *LOOP.lock().unwrap() {
         return last;
@@ -94,6 +99,7 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
             let quiet = QUIET.load(Ordering::Relaxed);
             format!("{level:.1} {share:.2} -{quiet}\n")
         }
+        "energy" => format!("{:.9}\n", std::mem::take(&mut *ENERGY.lock().unwrap())),
         "crypto" => p4m_livekit::bench::encryption(rest.parse().unwrap_or(80)) + "\n",
         "gaps" => {
             let (out, missed) = audio::gaps();

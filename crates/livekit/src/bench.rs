@@ -31,17 +31,22 @@ pub fn encryption(bytes: usize) -> String {
 
     // What is in a packet after the encryption between the callers.
     let srtp = str0m_rust_crypto::default_provider().srtp_provider;
-    let mut gcm = srtp.aead_aes_128_gcm().create_cipher([7; 16], true);
     let (header, iv) = ([0x80; 20], [1; 12]);
     let mut packet = vec![0; sealed.len() + 16];
     let mut plain = vec![0; sealed.len()];
+    // LiveKit and str0m agree on the one with 256 bits.
+    let mut gcm = srtp.aead_aes_256_gcm().create_cipher([7; 32], true);
     gcm.encrypt(&iv, &header, &sealed, &mut packet).unwrap();
     let arrived = packet.clone();
-    time("srtp-gcm-encrypt", &mut || {
+    time("srtp-256-encrypt", &mut || {
         gcm.encrypt(&iv, &header, &sealed, &mut packet).unwrap();
     });
-    time("srtp-gcm-decrypt", &mut || {
+    time("srtp-256-decrypt", &mut || {
         gcm.decrypt(&iv, &[&header], &arrived, &mut plain).unwrap();
+    });
+    let mut gcm = srtp.aead_aes_128_gcm().create_cipher([7; 16], true);
+    time("srtp-128-encrypt", &mut || {
+        gcm.encrypt(&iv, &header, &sealed, &mut packet).unwrap();
     });
     text
 }
@@ -50,6 +55,6 @@ pub fn encryption(bytes: usize) -> String {
 mod tests {
     #[test]
     fn it_runs() {
-        assert!(super::encryption(80).contains("srtp-gcm-decrypt"));
+        assert!(super::encryption(80).contains("srtp-256-decrypt"));
     }
 }
