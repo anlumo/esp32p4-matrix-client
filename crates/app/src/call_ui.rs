@@ -1,7 +1,7 @@
 //! The call on the screens: rings, shows who is there, and passes on what the user does.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{self, Rc};
 use std::time::{Duration, Instant};
 
 use p4m_core::quiet::{Allowed, Cause, allowed};
@@ -16,12 +16,18 @@ use crate::ui::{disc, initials, room_name};
 const OVER: Duration = Duration::from_secs(3);
 /// Somebody may be in another room and wants to know who it was.
 const MISSED: Duration = Duration::from_secs(30);
+/// One round of the ringing (`Tone::Ring`).
+const RING: Duration = Duration::from_secs(3);
 const NEWS: Duration = Duration::from_secs(4);
 
 pub struct CallUi {
     app: Weak<App>,
     matrix: Matrix,
+    this: rc::Weak<Self>,
+    /// Somebody calls, whether that is on the screen or not.
+    incoming: RefCell<Option<View>>,
     shown: RefCell<Option<View>>,
+    asking: Timer,
     clock: Timer,
     closing: Timer,
     news: Timer,
@@ -36,10 +42,13 @@ fn may_ring(app: &App) -> Allowed {
 
 impl CallUi {
     pub fn new(app: &App, matrix: Matrix) -> Rc<Self> {
-        let ui = Rc::new(Self {
+        let ui = Rc::new_cyclic(|this| Self {
             app: app.as_weak(),
             matrix,
+            this: this.clone(),
+            incoming: Default::default(),
             shown: Default::default(),
+            asking: Default::default(),
             clock: Default::default(),
             closing: Default::default(),
             news: Default::default(),
@@ -62,8 +71,6 @@ impl CallUi {
         });
 
         // The same setting as in the menu.
-        let volume = app.global::<Volume>();
-        page.set_volume(volume.get_speaker());
         let weak = app.as_weak();
         page.on_show_volume(move |percent| {
             let Some(app) = weak.upgrade() else { return };
@@ -80,23 +87,43 @@ impl CallUi {
     }
 
     pub fn update(&self, view: Option<View>) {
+        if view.as_ref().is_some_and(|v| v.phase == Phase::Incoming) {
+            self.incoming.replace(view);
+            let this = self.this.clone();
+            self.asking.start(TimerMode::Repeated, RING, move || {
+                if let Some(this) = this.upgrade() {
+                    this.ask();
+                }
+            });
+            return self.ask();
+        }
+        self.asking.stop();
+        self.incoming.replace(None);
+        self.matrix.ring(false);
+        self.display(view);
+    }
+
+    /// Before each round of the ringing: "do not disturb" can be switched in between.
+    fn ask(&self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let may = may_ring(&app);
+        self.matrix.ring(may.sound);
+        let view = self.incoming.borrow().clone().filter(|_| may.screen);
+        let shown = self.shown.borrow().clone();
+        let is_shown = shown.is_some_and(|v| v.phase == Phase::Incoming);
+        if view.is_some() != is_shown {
+            self.display(view);
+        }
+    }
+
+    fn display(&self, view: Option<View>) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
         let before = self.shown.replace(view.clone());
-        let incoming = |view: &Option<View>| {
-            let phase = view.as_ref().map(|view| &view.phase);
-            phase == Some(&Phase::Incoming)
-        };
         let page = app.global::<Call>();
-        if incoming(&view) != incoming(&before) {
-            let may = may_ring(&app);
-            self.matrix.ring(incoming(&view) && may.sound);
-            if incoming(&view) && !may.screen {
-                self.shown.replace(None);
-                return;
-            }
-        }
         let Some(view) = view else {
             return close(&page, &self.clock);
         };
@@ -109,6 +136,7 @@ impl CallUi {
             page.set_small(false);
         }
         self.closing.stop();
+        page.set_volume(app.global::<Volume>().get_speaker());
         self.show(&page, &view);
         self.show_news(&page, before.as_ref(), &view);
         if view.phase == Phase::Talking {

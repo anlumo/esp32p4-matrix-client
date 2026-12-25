@@ -217,6 +217,14 @@ fn calls() {
     assert!(!device.host.rings.load(Ordering::Relaxed));
     assert_eq!(peer.phase(), Some(Phase::Calling));
     device.sim.shoot("call-8-quiet");
+    // Switched off while it still rings there, it rings here too, and the other way round.
+    device.sim.app.global::<DoNotDisturb>().set_on(false);
+    device.wait("ringing", |sim| step(sim) == CallStep::Incoming);
+    assert!(device.host.rings.load(Ordering::Relaxed));
+    device.sim.app.global::<DoNotDisturb>().set_on(true);
+    device.wait("quiet", |sim| step(sim) == CallStep::None);
+    assert!(!device.host.rings.load(Ordering::Relaxed));
+    assert_eq!(peer.phase(), Some(Phase::Calling), "nothing was declined");
     tap(&mut device, PHONE);
     talk(&mut device, &peer);
     hang_up(&mut device);
