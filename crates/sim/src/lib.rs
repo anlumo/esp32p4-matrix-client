@@ -50,23 +50,18 @@ impl Sim {
             start: Instant::now(),
         }))
         .expect("set the platform");
-        let app = App::new().expect("create the UI");
-        app.show().expect("show the UI");
-
-        // As in the firmware: the on-screen keys become key events.
-        let keys = app.global::<KeyboardInput>();
-        let to = window.clone();
-        keys.on_key(move |text| press(&to, text));
-        let to = window.clone();
-        keys.on_backspace(move || press(&to, Key::Backspace.into()));
-        let to = window.clone();
-        keys.on_accept(move || press(&to, Key::Return.into()));
         Self {
-            app,
+            app: start_app(&window),
             window,
             pixels: vec![Rgb565Pixel(0); W * H],
             dir: dir.into(),
         }
+    }
+
+    /// Start the app again, as after switching the device off and on.
+    pub fn restart(&mut self) {
+        self.app.hide().expect("hide the UI");
+        self.app = start_app(&self.window);
     }
 
     /// Run timers and draw, as the main loop of the firmware does.
@@ -77,11 +72,22 @@ impl Sim {
         });
     }
 
-    pub fn shoot(&mut self, name: &str) {
+    /// Draw everything, not only what is different.
+    pub fn draw(&mut self) {
         // Reactions to a changed layout come with the next picture.
         self.update();
         self.window.request_redraw();
         self.update();
+    }
+
+    /// The pixels in a part of the picture: x, y, width and height.
+    pub fn area(&self, (x, y, width, height): (usize, usize, usize, usize)) -> Vec<u16> {
+        let lines = self.pixels.chunks(W).skip(y).take(height);
+        lines.flat_map(|l| &l[x..x + width]).map(|p| p.0).collect()
+    }
+
+    pub fn shoot(&mut self, name: &str) {
+        self.draw();
         let rgb: Vec<u8> = self
             .pixels
             .iter()
@@ -144,6 +150,22 @@ impl Sim {
     pub fn accept(&self) {
         press(&self.window, Key::Return.into());
     }
+}
+
+fn start_app(window: &Rc<MinimalSoftwareWindow>) -> App {
+    let app = App::new().expect("create the UI");
+    app.show().expect("show the UI");
+
+    // As in the firmware: the on-screen keys become key events.
+    let keys = app.global::<KeyboardInput>();
+    let to = window.clone();
+    keys.on_key(move |text| press(&to, text));
+    let to = window.clone();
+    keys.on_backspace(move || press(&to, Key::Backspace.into()));
+    let to = window.clone();
+    keys.on_accept(move || press(&to, Key::Return.into()));
+    drop(keys);
+    app
 }
 
 fn press(window: &MinimalSoftwareWindow, text: SharedString) {
