@@ -5,17 +5,21 @@
 //!   the microphones hear of it, with and without echo canceller. NEAR is a second
 //!   voice, so many dB below its full loudness, that is added to what the microphones
 //!   hear; 0 is none.
+//! - `audio call SPEAKER SECONDS`: everything a call needs, in the background
+//! - `audio report`: how the call is doing
 //!
 //! Answers are a line with the kind and the length in bytes, then the bytes.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use esp_idf_svc::sys::*;
 use log::info;
 use p4m_sound::codec::{Decoder, Encoder, LONGEST};
 use p4m_sound::echo::Echo;
-use p4m_sound::{Ear, PACKET, RATE, STEP, ToVoice, VOICE_STEP, speech};
+use p4m_sound::{Ear, Listener, PACKET, RATE, STEP, Talker, ToVoice, VOICE_STEP, speech};
 
 use crate::board::audio::{self, Audio, ECHO_DELAY, audio, spawn_call};
 use crate::settings::Settings;
@@ -34,6 +38,8 @@ pub fn command(what: &str, to: &mut impl Write) -> io::Result<()> {
     let result = match words.first() {
         Some(&"bench") => run_call(bench).map(text),
         Some(&"echo") => run_call(move || echo(one, two)).map(|data| ("pcm", data)),
+        Some(&"call") => start_call(one, two),
+        Some(&"report") => Ok(text(REPORT.lock().unwrap().clone())),
         _ => Err("unknown command".into()),
     };
     let (kind, data) = result.unwrap_or_else(|e| text(format!("error: {e}")));
@@ -59,6 +65,10 @@ fn run_call<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static
 
 fn now() -> i64 {
     unsafe { esp_timer_get_time() }
+}
+
+fn free(caps: u32) -> usize {
+    unsafe { heap_caps_get_free_size(caps) / 1024 }
 }
 
 /// How long the pieces of a piece of work take, in microseconds.
@@ -244,4 +254,136 @@ fn echo(speaker: u32, near: u32) -> Result<Vec<u8>> {
         after.1 - before.1
     );
     Ok(out)
+}
+
+static REPORT: Mutex<String> = Mutex::new(String::new());
+
+/// Microseconds that each core had nothing to do.
+static IDLE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static LAST: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// The idle task calls this again and again. Short times between two calls are idle
+/// time; in longer ones another task was running.
+unsafe extern "C" fn count_idle() -> bool {
+    let core = esp_idf_svc::hal::cpu::core() as usize;
+    let time = now() as u32;
+    let passed = time.wrapping_sub(LAST[core].swap(time, Ordering::Relaxed));
+    if passed < 10 {
+        IDLE[core].fetch_add(passed, Ordering::Relaxed);
+    }
+    // Do not sleep, or there is nothing to count.
+    false
+}
+
+fn start_call(speaker: u32, seconds: u32) -> Result<Answer> {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::Relaxed) {
+        return Err("there is a call already".into());
+    }
+    for core in 0..2 {
+        unsafe { esp_register_freertos_idle_hook_for_cpu(Some(count_idle), core) };
+    }
+    let before = memory();
+    spawn_call("call", move || {
+        if let Err(e) = call(speaker, seconds, before) {
+            *REPORT.lock().unwrap() = format!("error: {e}");
+        }
+        for core in 0..2 {
+            unsafe { esp_deregister_freertos_idle_hook_for_cpu(Some(count_idle), core) };
+        }
+        RUNNING.store(false, Ordering::Relaxed);
+    })?;
+    Ok(text("started\n".into()))
+}
+
+/// Free KB, internal and PSRAM.
+fn memory() -> (usize, usize) {
+    (free(MALLOC_CAP_INTERNAL), free(MALLOC_CAP_SPIRAM))
+}
+
+fn call(speaker: u32, seconds: u32, before: (usize, usize)) -> Result<()> {
+    let mut ear = Ear::new(Some(Echo::new(ECHO_DELAY, false)));
+    let (mut talker, mut listener) = (Talker::default(), Listener::default());
+    let packets: Vec<_> = speech::packets(speech::FAR).collect();
+    // A network with 0 to 40 ms jitter that loses 2 %.
+    let mut random = 1u32;
+    let mut random = move || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random % 1000
+    };
+    let mut on_the_way = std::collections::BTreeMap::new();
+    let (mut listening, mut steps) = (Times::default(), 0);
+    let start = now();
+    let gaps = audio::gaps();
+    let mut idle = [0u64; 2];
+    let mut idle_before = [0, 1].map(|core: usize| IDLE[core].load(Ordering::Relaxed));
+    let mut last = start;
+    // The longest that it took from one step to the next.
+    let mut most = 0;
+    let listen = |play: &mut [i16; STEP]| {
+        let begin = now();
+        most = most.max(begin - last);
+        last = begin;
+        let time = begin / 1000;
+        if steps % 2 == 0 {
+            let number = steps / 2;
+            if random() >= 20 {
+                on_the_way.insert((time + i64::from(random() % 40), number), number);
+            }
+        }
+        while let Some(entry) = on_the_way.first_entry() {
+            if entry.key().0 > time {
+                break;
+            }
+            let number = entry.remove();
+            let packet = packets[number % packets.len()].to_vec();
+            listener.push(number as u16, (number * PACKET) as u32, packet, time);
+        }
+        listening.measure(|| listener.step(play, time));
+        steps += 1;
+        if steps % 1000 == 0 {
+            for core in 0..2 {
+                let count = IDLE[core].load(Ordering::Relaxed);
+                idle[core] += u64::from(count.wrapping_sub(idle_before[core]));
+                idle_before[core] = count;
+            }
+            let passed = now() - start;
+            let busy = idle.map(|idle| 100.0 - idle as f32 * 100.0 / passed as f32);
+            let new = audio::gaps();
+            let report = format!(
+                "after {} s:\n\
+                 listen, 10 ms: {listening}, {:.1} ms between two at most\n\
+                 cores busy: {:.1} %, {:.1} %\n\
+                 gaps: {} out, {} in\n\
+                 KB free, internal and PSRAM: {:?}, before {before:?}; stack {} bytes\n\
+                 {:?}\n",
+                passed / 1_000_000,
+                most as f32 / 1000.0,
+                busy[0],
+                busy[1],
+                new.0 - gaps.0,
+                new.1 - gaps.1,
+                memory(),
+                unused_stack(),
+                listener.stats(),
+            );
+            *REPORT.lock().unwrap() = report;
+        }
+        steps < seconds as usize * 100
+    };
+    let (mut talking, mut bytes) = (Times::default(), 0);
+    let talk = |voice: &[i16; VOICE_STEP]| {
+        let begin = now();
+        if let Some(packet) = talker.step(voice) {
+            talking.add(now() - begin);
+            bytes += packet.len();
+        }
+    };
+    let late = with_speaker(speaker, |audio| Ok(audio.call(&mut ear, listen, talk)?))?;
+    let rate = bytes * 8 / seconds.max(1) as usize;
+    *REPORT.lock().unwrap() +=
+        &format!("encode, 20 ms: {talking}, {rate} bit/s\nlate: {late}\nthe call is over\n");
+    Ok(())
 }

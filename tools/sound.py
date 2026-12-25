@@ -4,6 +4,8 @@
   sound.py <ip> bench                         how long Opus and the echo canceller take
   sound.py <ip> echo <speaker> <near> <name>  play a voice, write what was heard to
                                               <name>-*.wav; see src/remote/sound.rs
+  sound.py <ip> call <speaker> <seconds>      start everything a call needs
+  sound.py <ip> report                        how the call is doing
 
 The last three files of `echo` are what the microphones hear and what is left of it for
 the others. crates/sound/examples/echo.rs measures them.

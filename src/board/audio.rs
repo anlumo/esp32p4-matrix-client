@@ -5,6 +5,7 @@
 #![cfg_attr(not(feature = "remote"), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
 use p4m_core::volume;
-use p4m_sound::STEP;
+use p4m_sound::{Ear, STEP, VOICE_STEP};
 
 use super::{I2cDevice, check};
 
@@ -374,6 +375,62 @@ impl Audio {
         self.amplifier(false);
         self.listen(false).and(result)
     }
+
+    /// The sound of a call, until `listen` returns `false`: `listen` gives the next 10 ms
+    /// for the loudspeaker, `talk` gets the next 10 ms of our voice. Start it in a task
+    /// from [`spawn_call`].
+    ///
+    /// Both run on the other core, where they are more important than drawing: while the
+    /// screen changes a lot, one core cannot do everything in time. That costs another
+    /// 10 ms of delay. The result is how often `listen` was too late.
+    pub fn call(
+        &self,
+        ear: &mut Ear,
+        mut listen: impl FnMut(&mut [i16; STEP]) -> bool + Send,
+        mut talk: impl FnMut(&[i16; VOICE_STEP]) + Send,
+    ) -> Result<u32, EspError> {
+        let (to_loudspeaker, sounds) = channel();
+        let (to_talk, voices) = channel::<[i16; VOICE_STEP]>();
+        let _ = to_loudspeaker.send([0; STEP]);
+        let work = move || {
+            for voice in voices {
+                let mut sound = [0; STEP];
+                if !listen(&mut sound) || to_loudspeaker.send(sound).is_err() {
+                    break;
+                }
+                talk(&voice);
+            }
+        };
+        let mut late = 0;
+        std::thread::scope(|scope| {
+            // Gone at the end, also after an error, and then the other task ends too.
+            let to_talk = to_talk;
+            configure_call(Core::Core0)?;
+            let thread = std::thread::Builder::new()
+                .stack_size(CALL_STACK)
+                .spawn_scoped(scope, work);
+            let _ = ThreadSpawnConfiguration::default().set();
+            if let Err(e) = thread {
+                error!("no task for a call: {e}");
+                return Err(EspError::from_infallible::<ESP_ERR_NO_MEM>());
+            }
+            self.converse(|heard, play| {
+                match sounds.recv_timeout(Duration::from_millis(10)) {
+                    Ok(sound) => *play = sound,
+                    Err(RecvTimeoutError::Timeout) => late += 1,
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                }
+                // What was late makes the delay longer, so leave something out.
+                if let Some(newest) = sounds.try_iter().last() {
+                    *play = newest;
+                }
+                // The first microphone is enough, both hear the same.
+                let voice = ear.step(&heard.map(|both| both[0]), play);
+                to_talk.send(voice).is_ok()
+            })
+        })?;
+        Ok(late)
+    }
 }
 
 fn configure_call(core: Core) -> Result<(), EspError> {
@@ -387,7 +444,7 @@ fn configure_call(core: Core) -> Result<(), EspError> {
     config.set()
 }
 
-/// Start the task for a call, on the core that does not draw.
+/// Start the task for [`Audio::call`], on the core that does not draw.
 pub fn spawn_call<T: Send + 'static>(
     name: &str,
     work: impl FnOnce() -> T + Send + 'static,
