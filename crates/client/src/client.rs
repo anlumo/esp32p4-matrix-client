@@ -257,6 +257,9 @@ impl Client {
             request.filter = Some(filter(FIRST_PAGE).into());
         }
         request.since = since;
+        // When two people change something at the same moment, a timeline does not say
+        // what counts in the end. For example, both call each other.
+        request.use_state_after = true;
         let response = self.api.call_with_timeout(request, timeout + TIMEOUT)?;
         let closed = self.closed.lock().unwrap();
         if *closed {
@@ -343,6 +346,8 @@ impl Client {
         let count = |n: Option<UInt>| n.map_or(0, u64::from);
         room.unread = count(news.unread_notifications.notification_count);
         room.highlights = count(news.unread_notifications.highlight_count);
+        // Older servers send the state before the timeline.
+        let is_final = matches!(news.state, sync_events::State::After(_));
         for event in &state {
             room.set_state(event);
         }
@@ -351,6 +356,9 @@ impl Client {
             room.older = news.timeline.prev_batch;
         }
         for (event, original) in timeline {
+            if is_final && event.state_key.is_some() {
+                continue;
+            }
             self.signals.keep(id, &event);
             room.add_new(&event);
             if let Some(original) = original {
