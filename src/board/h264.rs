@@ -106,6 +106,15 @@ impl Encoder {
         )
     }
 
+    /// How many pictures per second share the bit rate. Counts from the next one on.
+    pub fn set_rate(&mut self, fps: u32) -> Result<(), EspError> {
+        let settings = unsafe { &raw mut (*self.settings).base };
+        check(
+            unsafe { esp_h264_enc_set_fps(settings, fps.clamp(1, 255) as u8) },
+            "picture rate",
+        )
+    }
+
     /// The next picture becomes a key frame.
     pub fn request_key_frame(&mut self) -> Result<(), EspError> {
         let settings = unsafe { &raw mut (*self.settings).base };

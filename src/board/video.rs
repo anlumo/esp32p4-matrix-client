@@ -1,8 +1,8 @@
 //! The camera at work: pictures for the screen and packets for a call, in a task of its
 //! own.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info, warn};
 
-use super::camera::{Camera, FPS, Frame, Mode};
+use super::camera::{Camera, FPS, Frame, LEAST_FPS, Mode};
 use super::h264::{Encoder, Packet};
 use super::memory::DmaBuffer;
 use super::ppa::{self, Picture, Ppa};
@@ -22,6 +22,8 @@ const STACK: usize = 16 * 1024;
 const PRIORITY: u8 = 6;
 /// The screen shows one, one waits for it, one is drawn.
 const PREVIEWS: usize = 3;
+/// So often the encoder is told how many pictures it really gets.
+const COUNT_FOR: Duration = Duration::from_secs(2);
 /// When there is not enough time for everything, the preview still moves this often.
 const PREVIEW_AT_LEAST: Duration = Duration::from_millis(100);
 
@@ -45,14 +47,24 @@ pub struct Encoding {
 pub struct Control {
     /// 0: no change.
     bits_per_second: AtomicU32,
+    /// 0: no change.
+    fps: AtomicU32,
     key_frame: AtomicBool,
     stop: AtomicBool,
+    /// How the last seconds went.
+    pub report: Mutex<String>,
 }
 
 impl Control {
     pub fn set_bitrate(&self, bits_per_second: u32) {
         self.bits_per_second
             .store(bits_per_second, Ordering::Relaxed);
+    }
+
+    /// Pictures per second for encoder and preview, from [`LEAST_FPS`] to [`FPS`].
+    pub fn set_rate(&self, fps: u32) {
+        let fps = fps.clamp(LEAST_FPS, FPS);
+        self.fps.store(fps, Ordering::Relaxed);
     }
 
     pub fn request_key_frame(&self) {
@@ -71,9 +83,11 @@ impl Video {
     pub fn start(
         preview: Option<Preview>,
         encoding: Option<Encoding>,
+        fps: u32,
         mode: Option<Mode>,
     ) -> Result<Self, EspError> {
         let small = encoding.as_ref().is_none_or(|encoding| encoding.size <= 8);
+        let fps = fps.clamp(LEAST_FPS, FPS);
         let mode = mode.unwrap_or(if small { Mode::Small } else { Mode::Large });
         let control = Arc::new(Control::default());
         let shared = control.clone();
@@ -89,7 +103,7 @@ impl Video {
         let task = std::thread::Builder::new()
             .name("camera".into())
             .stack_size(STACK)
-            .spawn(move || match Pipeline::new(mode, preview, encoding) {
+            .spawn(move || match Pipeline::new((mode, fps), preview, encoding) {
                 Ok(mut pipeline) => {
                     let _ = started.send(Ok(()));
                     pipeline.run(&shared);
@@ -125,12 +139,13 @@ struct Pipeline {
     /// The last one is the upright picture for the encoder.
     encoding: Option<(Encoding, Encoder, DmaBuffer)>,
     last_preview: Instant,
+    rate: Rate,
     stats: Stats,
 }
 
 impl Pipeline {
     fn new(
-        mode: Mode,
+        (mode, fps): (Mode, u32),
         preview: Option<Preview>,
         encoding: Option<Encoding>,
     ) -> Result<Self, EspError> {
@@ -145,7 +160,7 @@ impl Pipeline {
             .map(|encoding| {
                 let (width, height) = ppa::video_size(encoding.size);
                 let upright = DmaBuffer::new(width * height * 3 / 2)?;
-                let encoder = Encoder::new((width, height), FPS, encoding.bits_per_second)?;
+                let encoder = Encoder::new((width, height), fps, encoding.bits_per_second)?;
                 Ok::<_, EspError>((encoding, encoder, upright))
             })
             .transpose()?;
@@ -154,13 +169,18 @@ impl Pipeline {
             preview,
             encoding,
             last_preview: Instant::now(),
+            rate: Rate::new(fps),
             stats: Stats::default(),
-            camera: Camera::start(mode)?,
+            camera: Camera::start(mode, fps)?,
         })
     }
 
     fn run(&mut self, control: &Control) {
         while !control.stop.load(Ordering::Relaxed) {
+            let fps = control.fps.swap(0, Ordering::Relaxed);
+            if fps != 0 && self.camera.set_rate(fps).is_ok() {
+                self.set_encoder_rate(fps);
+            }
             let Some(frame) = self.camera.next(Duration::from_secs(1)) else {
                 warn!("no picture from the camera");
                 continue;
@@ -178,12 +198,19 @@ impl Pipeline {
             }
             drop(frame);
             if let Some(line) = self.stats.line() {
-                info!(
-                    "camera: {line}, {} lost, {}",
-                    self.camera.take_lost(),
-                    self.camera.state()
-                );
+                let (lost, state) = (self.camera.take_lost(), self.camera.state());
+                let line = format!("{line}, {lost} lost, {state}");
+                info!("camera: {line}");
+                *control.report.lock().unwrap() = line;
             }
+        }
+    }
+
+    fn set_encoder_rate(&mut self, fps: u32) {
+        self.rate = Rate::new(fps);
+        if let Some((_, encoder, _)) = &mut self.encoding {
+            // An error is in the log.
+            let _ = encoder.set_rate(fps);
         }
     }
 
@@ -225,7 +252,44 @@ impl Pipeline {
         self.stats.encoding += turned.elapsed();
         self.stats.count(&packet);
         (encoding.send)(packet);
+        if let Some(fps) = self.rate.count() {
+            self.set_encoder_rate(fps);
+        }
         Ok(())
+    }
+}
+
+/// The rate that the encoder counts on when it divides the bits.
+struct Rate {
+    told: u32,
+    /// The first picture that is not counted any more.
+    since: Option<Instant>,
+    pictures: u32,
+}
+
+impl Rate {
+    fn new(told: u32) -> Self {
+        Self {
+            told,
+            since: None,
+            pictures: 0,
+        }
+    }
+
+    /// One more picture. The real rate, if it is another one.
+    fn count(&mut self) -> Option<u32> {
+        let Some(since) = self.since else {
+            self.since = Some(Instant::now());
+            return None;
+        };
+        self.pictures += 1;
+        let time = since.elapsed();
+        if time < COUNT_FOR {
+            return None;
+        }
+        let real = (self.pictures as f32 / time.as_secs_f32()).round() as u32;
+        *self = Self::new(self.told);
+        (real.abs_diff(self.told) > 1).then_some(real.max(1))
     }
 }
 

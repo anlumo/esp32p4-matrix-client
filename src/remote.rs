@@ -12,7 +12,8 @@
 //! - `camera video SIZE KBITS PREVIEW X Y SECONDS`: sizes in sixteenths of 720x1280, 0 for
 //!   none; SIZE is 4, 8, 12 or 16, PREVIEW up to 9 (the height of the screen); answers
 //!   with records, see `Record`
-//! - `camera bitrate KBITS`, `camera key`: change that video, from another connection
+//! - `camera bitrate KBITS`, `camera rate FPS`, `camera key`: change that video, from
+//!   another connection
 
 mod sound;
 mod video;
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 
 use crate::Event;
-use crate::board::camera::{Camera, Mode};
+use crate::board::camera::{Camera, FPS, Mode};
 use crate::board::h264::Packet;
 use crate::board::load::Load;
 use crate::board::video::{Control, Encoding, Preview, Video};
@@ -131,6 +132,10 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
             info!("camera: {kbits} kbit/s from now on");
             c.set_bitrate(kbits as u32 * 1000);
         }),
+        ("rate", &[fps]) => running.iter().for_each(|c| {
+            info!("camera: {fps} pictures per second from now on");
+            c.set_rate(fps as u32);
+        }),
         ("key", []) => running.iter().for_each(|c| {
             info!("camera: key frame, please");
             c.request_key_frame();
@@ -141,7 +146,7 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
 }
 
 fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
-    let camera = Camera::start(Mode::Large).map_err(std::io::Error::other)?;
+    let camera = Camera::start(Mode::Large, FPS).map_err(std::io::Error::other)?;
     let mut frame = None;
     // Exposure and white balance need a moment.
     let start = Instant::now();
@@ -243,7 +248,7 @@ fn video(
     // flash in the picture.
     let load = Load::now();
     let mut measured = Instant::now();
-    let video = Video::start(screen, encoding, None).map_err(std::io::Error::other)?;
+    let video = Video::start(screen, encoding, FPS, None).map_err(std::io::Error::other)?;
     *control.lock().unwrap() = Some(video.control.clone());
     *VIDEO.lock().unwrap() = Some(video.control.clone());
 

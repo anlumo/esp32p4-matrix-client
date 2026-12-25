@@ -17,7 +17,7 @@ use super::check;
 use super::memory::DmaBuffer;
 use super::ov5647::{self, Sensor};
 
-pub use super::ov5647::{FPS, Mode};
+pub use super::ov5647::{FPS, LEAST_FPS, Mode};
 
 /// One is being filled, one is in use, one waits.
 const BUFFERS: usize = 3;
@@ -144,7 +144,7 @@ unsafe impl Send for Camera {}
 
 impl Camera {
     /// Switch the camera on. The interrupts run on the core of the caller.
-    pub fn start(mode: Mode) -> Result<Self, EspError> {
+    pub fn start(mode: Mode, fps: u32) -> Result<Self, EspError> {
         let sensor = Sensor::find()?;
         let pool = Pool {
             mode,
@@ -169,8 +169,9 @@ impl Camera {
             unsafe { esp_cam_ctlr_start(camera.receiver) },
             "camera receiver",
         )?;
-        camera.sensor.start(mode)?;
-        info!("camera ON, {}x{}", mode.width(), mode.height());
+        camera.sensor.start(mode, fps)?;
+        let (width, height) = (mode.width(), mode.height());
+        info!("camera ON, {width}x{height}, {fps} per second");
         Ok(camera)
     }
 
@@ -286,6 +287,16 @@ impl Camera {
             check(esp_isp_color_configure(self.isp, &color), "ISP contrast")?;
             check(esp_isp_color_enable(self.isp), "ISP contrast")
         }
+    }
+
+    /// Pictures per second, at most [`FPS`].
+    pub fn set_rate(&self, fps: u32) -> Result<(), EspError> {
+        check(
+            self.sensor
+                .set_rate(fps)
+                .map_or_else(|e| e.code(), |()| ESP_OK),
+            "rate of the camera",
+        )
     }
 
     /// The newest picture; older ones that nobody fetched are left out.

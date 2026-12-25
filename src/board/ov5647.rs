@@ -53,7 +53,11 @@ impl Mode {
     }
 }
 
+/// The most pictures per second. Fewer are possible, see [`Sensor::set_rate`].
 pub const FPS: u32 = 30;
+pub const LEAST_FPS: u32 = 5;
+/// Independent of the rate.
+const LINES_PER_SECOND: u32 = 1639 * FPS;
 pub const LANES: u8 = 2;
 /// Megabits per second and lane.
 pub const LANE_RATE: i32 = 442;
@@ -62,6 +66,8 @@ const STANDBY: u16 = 0x0100;
 const RESET: u16 = 0x0103;
 const CHIP_ID: u16 = 0x300A;
 const MIPI: u16 = 0x4800;
+/// Per picture, with those that are only time.
+const LINES: u16 = 0x380E;
 
 /// From Espressif's esp_cam_sensor 2.7.0 (1280x960, Apache-2.0), with other values for
 /// what is marked.
@@ -149,17 +155,33 @@ impl Sensor {
     }
 
     /// Send pictures. The receiver has to be ready.
-    pub fn start(&self, mode: Mode) -> Result<(), EspError> {
+    pub fn start(&self, mode: Mode, fps: u32) -> Result<(), EspError> {
         self.write(STANDBY, 0)?;
         self.write(RESET, 1)?;
         std::thread::sleep(Duration::from_millis(10));
         let registers = REGISTERS.iter().chain(mode.registers());
-        registers
-            .into_iter()
-            .try_for_each(|&(r, v)| self.write(r, v))?;
+        for &(register, value) in registers {
+            self.write(register, value)?;
+        }
+        self.set_rate(fps)?;
         // The clock lane rests between the lines.
         self.write(MIPI, 0x24)?;
         self.write(STANDBY, 1)
+    }
+
+    /// With fewer pictures the sensor waits longer after each. That costs nothing: neither
+    /// receiver nor memory have to do with the pictures that are left out. The lines keep
+    /// their time, and so does the exposure.
+    pub fn set_rate(&self, fps: u32) -> Result<(), EspError> {
+        let lines = LINES_PER_SECOND / fps.clamp(LEAST_FPS, FPS);
+        self.write(LINES, (lines >> 8) as u8)?;
+        self.write(LINES + 1, lines as u8)
+    }
+
+    /// Coloured bars instead of the scene, for tests that need not see the room.
+    #[cfg(feature = "remote")]
+    pub fn show_bars(&self) -> Result<(), EspError> {
+        self.write(0x503D, 0x80)
     }
 
     /// No pictures any more; the sensor sleeps.

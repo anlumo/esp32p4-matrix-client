@@ -97,6 +97,12 @@ impl I2cDevice {
     }
 }
 
+impl Drop for I2cDevice {
+    fn drop(&mut self) {
+        let _ = check(unsafe { i2c_master_bus_rm_device(self.0) }, "I2C device");
+    }
+}
+
 /// Addresses that answer on the bus, to see which parts are there.
 pub fn scan_i2c() -> Vec<u16> {
     let Ok(bus) = i2c_bus() else {
