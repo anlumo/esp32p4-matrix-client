@@ -7,6 +7,7 @@
 //! - [`presence::Presence`] puts this device into the call and keeps it there.
 //! - [`keys::MediaKeys`] exchanges the media keys. It can wait long for other servers,
 //!   so give it another task than the presence, which must not be late.
+//! - [`ring`] is for calling somebody, being called and declining.
 //! - [`transport`] finds the LiveKit server and gets the token for it.
 //!
 //! This is Element Call's mode `compatibility`: memberships are state events. In its
@@ -17,6 +18,7 @@
 pub mod keys;
 pub mod member;
 pub mod presence;
+pub mod ring;
 pub mod transport;
 
 use std::time::Duration;
