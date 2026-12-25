@@ -1768,6 +1768,7 @@ dependencies = [
  "p4m-app",
  "p4m-client",
  "p4m-core",
+ "p4m-livekit",
  "p4m-sound",
  "p4m-ui",
  "p4m-video",
@@ -4366,6 +4367,9 @@ dependencies = [
  "log",
  "p4m-client",
  "p4m-core",
+ "p4m-livekit",
+ "p4m-rtc",
+ "p4m-sound",
  "p4m-ui",
  "ruma",
 ]

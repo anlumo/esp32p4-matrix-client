@@ -60,7 +60,7 @@ fn run_call<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static
         info!("a call leaves {} bytes of its stack", unused_stack());
         result
     };
-    spawn_call("call", work)?.join().map_err(|_| "panic")?
+    spawn_call(work)?.join().map_err(|_| "panic")?
 }
 
 fn now() -> i64 {
@@ -284,7 +284,7 @@ fn start_call(speaker: u32, seconds: u32) -> Result<Answer> {
         unsafe { esp_register_freertos_idle_hook_for_cpu(Some(count_idle), core) };
     }
     let before = memory();
-    spawn_call("call", move || {
+    spawn_call(move || {
         if let Err(e) = call(speaker, seconds, before) {
             *REPORT.lock().unwrap() = format!("error: {e}");
         }

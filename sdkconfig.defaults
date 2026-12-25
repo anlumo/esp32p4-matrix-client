@@ -46,6 +46,11 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
+# A call has 3 sockets of its own and more requests to the server at once. Pictures come
+# as many packets in a row.
+CONFIG_LWIP_MAX_SOCKETS=20
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=32
+
 # --- ESP-Hosted: P4 <-> C6 over SDIO slot 1, 4 bits; the preset has the pins ---
 CONFIG_ESP_HOSTED_P4_DEV_BOARD_FUNC_BOARD=y
 CONFIG_ESP_WIFI_REMOTE_ENABLED=y

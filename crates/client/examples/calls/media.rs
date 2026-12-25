@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use p4m_client::api::{Error, Result};
 use p4m_livekit::crypt::Codec;
-use p4m_livekit::pc::Call;
+use p4m_livekit::pc;
+use p4m_livekit::run::Call;
 use p4m_livekit::session::{Event, Frame, Kind, Session};
 use p4m_rtc::keys::News;
 use p4m_rtc::transport::Access;
@@ -50,7 +51,7 @@ impl Media {
             videos: HashMap::new(),
         };
         let (ended, wanted) = (over.clone(), next.clone());
-        let call = Call::start(session, move |session, event| match event {
+        let call = Call::start(pc::net(), session, move |session, event| match event {
             Event::Track(track) => {
                 println!("track {} of {}: {track:?}", track.id, track.identity);
                 if track.kind == Kind::Video {

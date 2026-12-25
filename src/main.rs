@@ -4,14 +4,17 @@
 //! reports with an [`Event`].
 
 mod board;
+mod calls;
 mod clock;
 mod http;
 mod matrix;
+mod net;
 mod portal;
 #[cfg(feature = "remote")]
 mod remote;
 mod screen;
 mod settings;
+mod tasks;
 mod wifi;
 
 use std::cell::Cell;
@@ -24,7 +27,9 @@ use log::{error, info};
 use p4m_app::matrix::{Matrix, Update};
 use p4m_app::ui::Ui;
 use p4m_ui::slint::{ComponentHandle, ModelRc, VecModel};
-use p4m_ui::{App, Backlight, DoNotDisturb, KeyboardInput, Nav, Network, Page, Volume, WifiStep};
+use p4m_ui::{
+    App, Backlight, Call, DoNotDisturb, KeyboardInput, Nav, Network, Page, Volume, WifiStep,
+};
 
 use board::audio;
 use board::display::{Display, set_backlight};
@@ -103,7 +108,7 @@ fn main() {
                 Event::Wifi(event) => {
                     #[cfg(feature = "remote")]
                     if matches!(event, WifiEvent::Connected { .. }) {
-                        remote::start_server(events.clone());
+                        remote::start_server(events.clone(), setup.matrix.clone());
                     }
                     setup.show(&screen.app, event);
                 }
@@ -120,9 +125,10 @@ fn main() {
             }
             next = inbox.try_recv().ok();
         }
-        // Holding the backspace key or the brightness is not meant.
+        // Holding the backspace key or the brightness is not meant, nor anything in a call.
         let held = screen.app.global::<KeyboardInput>().get_pressed()
-            || screen.app.global::<Backlight>().get_held();
+            || screen.app.global::<Backlight>().get_held()
+            || screen.app.global::<Call>().get_open();
         if screen.long_press() && !held {
             info!("long press: WiFi setup");
             screen.app.global::<Nav>().invoke_show_wifi();

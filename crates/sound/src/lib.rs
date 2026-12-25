@@ -13,11 +13,13 @@ pub mod codec;
 pub mod echo;
 pub mod jitter;
 mod listener;
+pub mod meter;
 mod rate;
 #[cfg(feature = "speech")]
 pub mod speech;
 mod stretch;
 mod talker;
+pub mod tones;
 
 pub use listener::{Listener, Stats};
 pub use rate::ToVoice;

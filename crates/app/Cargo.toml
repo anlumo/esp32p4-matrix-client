@@ -4,9 +4,16 @@ version = "0.1.0"
 edition = "2024"
 description = "Connects the Matrix client with the screens; shared by the firmware and the simulator"
 
+[features]
+# For tests.
+commands = []
+
 [dependencies]
 log = "0.4"
 p4m-client = { path = "../client" }
 p4m-core = { path = "../core" }
+p4m-livekit = { path = "../livekit" }
+p4m-rtc = { path = "../rtc" }
+p4m-sound = { path = "../sound" }
 p4m-ui = { path = "../ui" }
 ruma = { version = "0.18.0", default-features = false }

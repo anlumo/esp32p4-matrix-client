@@ -43,6 +43,9 @@ pub enum Command {
     Join(WifiLogin),
     /// The user left the setup: go back to the stored network.
     Close,
+    /// Be without a network for this long.
+    #[cfg(feature = "remote")]
+    Interrupt(Duration),
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +87,16 @@ pub struct Wifi(Sender<Message>);
 impl Wifi {
     pub fn send(&self, command: Command) {
         let _ = self.0.send(Message::Command(command));
+    }
+}
+
+/// For tests of what happens then.
+#[cfg(feature = "remote")]
+pub fn interrupt(time: Duration) {
+    if let Some(messages) = MESSAGES.get() {
+        // The answer to the command still has to get out.
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = messages.send(Message::Command(Command::Interrupt(time)));
     }
 }
 
@@ -228,6 +241,11 @@ impl Task {
                 {
                     self.join(login, true);
                 }
+            }
+            #[cfg(feature = "remote")]
+            Message::Command(Command::Interrupt(time)) => {
+                self.disconnect();
+                self.retry_at = Some(Instant::now() + time);
             }
             Message::ScanDone => self.finish_scan(),
             Message::GotIp(ip) => {

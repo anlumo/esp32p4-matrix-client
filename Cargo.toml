@@ -10,7 +10,7 @@ description = "Matrix client for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7"
 [features]
 # Test aid, never for normal use: a TCP server on port 4211 that feeds touches
 # and returns the picture (src/remote.rs).
-remote = ["p4m-sound/speech"]
+remote = ["p4m-app/commands", "p4m-livekit/bench", "p4m-sound/speech"]
 
 [dependencies]
 esp-idf-svc = "0.54"
@@ -19,6 +19,7 @@ http = "1"
 p4m-app = { path = "crates/app" }
 p4m-client = { path = "crates/client" }
 p4m-core = { path = "crates/core" }
+p4m-livekit = { path = "crates/livekit" }
 p4m-sound = { path = "crates/sound" }
 p4m-ui = { path = "crates/ui" }
 p4m-video = { path = "crates/video" }
@@ -39,7 +40,42 @@ embuild = "0.33.7"
 # Always build with --release: debug code is 30 to 300 times slower here.
 [profile.release]
 opt-level = 3
+# Generic code is there once per unit.
+codegen-units = 1
 debug = true
+
+# These are large and have nothing to do for each packet of a call or each picture. The
+# partition is too small for everything at full speed.
+[profile.release.package.dimpl]
+opt-level = "s"
+[profile.release.package.matrix-sdk-common]
+opt-level = "s"
+[profile.release.package.matrix-sdk-crypto]
+opt-level = "s"
+[profile.release.package.p4m-app]
+opt-level = "s"
+[profile.release.package.p4m-client]
+opt-level = "s"
+[profile.release.package.p4m-rtc]
+opt-level = "s"
+[profile.release.package.ruma-client-api]
+opt-level = "s"
+[profile.release.package.ruma-common]
+opt-level = "s"
+[profile.release.package.ruma-events]
+opt-level = "s"
+[profile.release.package.ruma-federation-api]
+opt-level = "s"
+[profile.release.package.ruma-identifiers-validation]
+opt-level = "s"
+[profile.release.package.sctp-proto]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.tracing-core]
+opt-level = "s"
 
 [package.metadata.esp-idf-sys]
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults"]

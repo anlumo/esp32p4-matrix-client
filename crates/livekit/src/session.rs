@@ -62,6 +62,8 @@ pub struct Frame {
     /// When it is to be played, on the sender's clock: 48000 (sound) or 90000 (video) are
     /// one second. Begins anywhere.
     pub time: u64,
+    /// Of the last RTP packet of it. The next frame begins with the number after that.
+    pub sequence: u16,
     /// Something is missing before this one.
     pub gap: bool,
     /// A picture that stands for itself.
@@ -88,6 +90,9 @@ pub enum Event {
     Connected,
     /// The connection is lost and tried again.
     Interrupted,
+    /// What we send gets through now, or no longer. That can be so for some seconds
+    /// without the websocket.
+    Media(bool),
     /// There is a track, or something about it has changed.
     Track(Track),
     Gone {
@@ -175,6 +180,8 @@ pub struct Session {
     local: Option<[SocketAddr; 2]>,
     /// For sending and for receiving.
     peers: Option<[Peer; 2]>,
+    /// The last [`Event::Media`].
+    up: bool,
     offer: Option<Offer>,
     offers: u32,
     /// Something has changed since the last offer.
@@ -205,6 +212,7 @@ impl Session {
             sid: String::new(),
             local: None,
             peers: None,
+            up: false,
             offer: None,
             offers: 0,
             offer_again: false,
@@ -247,7 +255,11 @@ impl Session {
             if let Some(output) = self.out.pop_front() {
                 return Some(output);
             }
-            if let Some(step) = self.signal.step(now) {
+            let up = self.is_up(Side::Send);
+            if up != self.up {
+                self.up = up;
+                self.event(Event::Media(up));
+            } else if let Some(step) = self.signal.step(now) {
                 self.step(step, now);
             } else if !self.on_time(now) {
                 return None;
@@ -364,6 +376,7 @@ impl Session {
                     codec,
                     data: content,
                     time: data.time.numer(),
+                    sequence: data.seq_range.end().as_u16(),
                     gap: std::mem::take(&mut remote.gap),
                     key: data.is_keyframe(),
                 };

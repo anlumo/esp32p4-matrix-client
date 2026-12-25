@@ -16,10 +16,12 @@ use serde_json::{Value, json};
 use crate::member::{EXPIRES, Member, Own};
 use crate::{RETRY, retry_after};
 
-// The times of Element Call (`sdk/src/config.ts`), for a client that renews its leave
+// Mostly the times of Element Call (`sdk/src/config.ts`), for a client that renews its leave
 // event itself.
-/// After this time without a sign of life the server takes the membership back.
-const LEAVE_AFTER: Duration = Duration::from_secs(18);
+/// After this time without a sign of life the server takes the membership back. Element
+/// Call has 18 s, but the display needs up to 5 s to be back in the WiFi. In a chat of two
+/// the other side hangs up when we are taken out.
+const LEAVE_AFTER: Duration = Duration::from_secs(30);
 const RENEW: Duration = Duration::from_secs(4);
 /// A renewal without an answer is tried again soon.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(2);
@@ -394,7 +396,7 @@ mod tests {
         let fake = fake();
         let mut p = presence(&fake);
         assert_eq!(p.step(secs(0), &[]).unwrap(), RENEW);
-        assert_eq!(done(&fake), ["later 18s", "join 4 h", "restart"]);
+        assert_eq!(done(&fake), ["later 30s", "join 4 h", "restart"]);
         assert_eq!(p.step(secs(3), &[]).unwrap(), secs(1));
         assert!(done(&fake).is_empty());
         assert_eq!(p.step(secs(4), &[]).unwrap(), RENEW);
@@ -429,7 +431,7 @@ mod tests {
         p.step(secs(0), &[]).unwrap();
         assert_eq!(
             done(&fake),
-            ["later 18s", "join 4 h", "restart", "later 18s"]
+            ["later 30s", "join 4 h", "restart", "later 30s"]
         );
     }
 
@@ -445,7 +447,7 @@ mod tests {
         done(&fake);
         fake.errors.replace([error(404, "M_NOT_FOUND")].into());
         p.step(secs(30), &[]).unwrap();
-        assert_eq!(done(&fake), ["restart", "later 18s", "join 4 h", "restart"]);
+        assert_eq!(done(&fake), ["restart", "later 30s", "join 4 h", "restart"]);
     }
 
     #[test]
@@ -491,7 +493,7 @@ mod tests {
         p.step(secs(0), &[]).unwrap();
         assert_eq!(
             done(&fake),
-            ["later 18s", "later 9s", "join 4 h", "restart"]
+            ["later 30s", "later 15s", "join 4 h", "restart"]
         );
     }
 

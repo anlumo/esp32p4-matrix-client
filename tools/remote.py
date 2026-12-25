@@ -6,6 +6,7 @@
   remote.py <ip> drag <x0> <y0> <x1> <y1> [milliseconds]
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
+  remote.py <ip> echo <url>            the same with a websocket that echoes
   remote.py <ip> photo <file.png> [width]
                                        picture of the camera, upright; width of the
                                        sensor's picture: 1280 or 640
@@ -213,8 +214,8 @@ if __name__ == "__main__":
     if len(sys.argv) < 3 or len(sys.argv) < 4 and sys.argv[2] != "ppa":
         sys.exit(__doc__)
     board, what, args = Board(sys.argv[1]), sys.argv[2], sys.argv[3:]
-    if what == "get":
-        board.send(f"get {args[0]}")
+    if what in ("get", "echo"):
+        board.send(f"{what} {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
     elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play"):

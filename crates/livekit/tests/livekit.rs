@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use common::{env, picture, room, token};
 use p4m_livekit::crypt::Codec;
-use p4m_livekit::pc::Call;
+use p4m_livekit::pc;
+use p4m_livekit::run::Call;
 use p4m_livekit::session::{Event, Kind, Session, Side, Track};
 use p4m_livekit::signal::End;
 use ropus::{Application, Channels, DecodeMode, Decoder, Encoder};
@@ -69,7 +70,7 @@ impl Client {
         let mut session = Session::new(&server, &token, encrypted, Instant::now());
         prepare(&mut session);
         let (sender, events) = channel();
-        let call = Call::start(session, move |_, event| {
+        let call = Call::start(pc::net(), session, move |_, event| {
             let _ = sender.send(event);
         });
         Self { call, events }
@@ -138,7 +139,9 @@ fn a_wrong_token_is_refused() {
     let server = format!("ws://{}:17880", env("HOST_IP"));
     let session = Session::new(&server, "x.y.z", false, Instant::now());
     let (sender, events) = channel();
-    let _call = Call::start(session, move |_, event| sender.send(event).unwrap());
+    let _call = Call::start(pc::net(), session, move |_, event| {
+        sender.send(event).unwrap()
+    });
     let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(event, Event::Ended(End::Refused));
 }

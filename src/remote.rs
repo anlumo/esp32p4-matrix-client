@@ -3,8 +3,9 @@
 //!
 //! Commands are lines, on the serial console or on TCP port 4211:
 //! `tap X Y`, `down X Y`, `up`, and only on TCP `shot`, which answers with the
-//! 720x1280 RGB565 pixels of the glass. `get URL` tests the network. `audio ...` is in
-//! src/remote/sound.rs, `video ...` in src/remote/video.rs.
+//! 720x1280 RGB565 pixels of the glass. `get URL` and `echo URL` (a websocket) test the
+//! network. `audio ...` is in src/remote/sound.rs, `call ...` in src/remote/calls.rs,
+//! `video ...` in src/remote/video.rs.
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
 //! - `camera photo WIDTH`: a line of text, then the pixels of YUV 4:2:0 (board/camera.rs)
@@ -17,6 +18,7 @@
 //! - `camera bitrate KBITS`, `camera rate FPS`, `camera key`: change that video, from
 //!   another connection
 
+pub mod calls;
 mod sound;
 mod video;
 
@@ -28,6 +30,8 @@ use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::EspError;
 use log::{info, warn};
+
+use p4m_app::matrix::Matrix;
 
 use crate::Event;
 use crate::board::camera::{Camera, FPS, Frame, Mode};
@@ -59,29 +63,29 @@ pub fn start_console(events: Sender<Event>) {
         .expect("start the console task");
 }
 
-pub fn start_server(events: Sender<Event>) {
+pub fn start_server(events: Sender<Event>, matrix: Matrix) {
     std::thread::Builder::new()
         .name("remote".into())
         .stack_size(16 * 1024)
         .spawn(move || {
-            if let Err(e) = serve(&events) {
+            if let Err(e) = serve(&events, &matrix) {
                 warn!("remote control: {e}");
             }
         })
         .expect("start the remote control");
 }
 
-fn serve(events: &Sender<Event>) -> std::io::Result<()> {
+fn serve(events: &Sender<Event>, matrix: &Matrix) -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", 4211))?;
     warn!("REMOTE CONTROL on port 4211: this is a test build");
     for stream in listener.incoming() {
-        let (stream, events) = (stream?, events.clone());
+        let (stream, events, matrix) = (stream?, events.clone(), matrix.clone());
         // Each its own task, so that the screen can be used while a video runs.
         std::thread::Builder::new()
             .name("remote".into())
             .stack_size(16 * 1024)
             .spawn(move || {
-                if let Err(e) = answer(&stream, &events) {
+                if let Err(e) = answer(&stream, &events, &matrix) {
                     warn!("remote control: {e}");
                 }
             })?;
@@ -89,7 +93,7 @@ fn serve(events: &Sender<Event>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()> {
+fn answer(mut stream: &TcpStream, events: &Sender<Event>, matrix: &Matrix) -> std::io::Result<()> {
     // A PC that is gone must not keep the camera on.
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // By reference: lwIP cannot duplicate a socket for `try_clone`.
@@ -111,6 +115,8 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>) -> std::io::Result<()>
             sound::command(what, &mut stream)?;
         } else if let Some(what) = line.strip_prefix("video ") {
             video::command(what, &mut from, stream, events)?;
+        } else if let Some(what) = line.strip_prefix("call ") {
+            calls::command(what, matrix, &mut stream)?;
         } else {
             command(line, events);
         }
@@ -357,9 +363,27 @@ fn get(url: &str) {
     }
 }
 
+/// Have a server send a text back over a websocket, to test that of LiveKit.
+fn echo(url: &str) {
+    let url = url.to_string();
+    let test = move || {
+        let start = Instant::now();
+        let result = p4m_livekit::run::echo(&crate::net::EspNet, &url);
+        info!("echo {url}: {result:?} after {:?}", start.elapsed());
+    };
+    p4m_livekit::run::Net::spawn(
+        &crate::net::EspNet,
+        p4m_livekit::run::Kind::Websocket,
+        Box::new(test),
+    );
+}
+
 fn command(line: &str, events: &Sender<Event>) {
     if let Some(url) = line.strip_prefix("get ") {
         return get(url.trim());
+    }
+    if let Some(url) = line.strip_prefix("echo ") {
+        return echo(url.trim());
     }
     let mut words = line.split_whitespace();
     let what = words.next().unwrap_or("");

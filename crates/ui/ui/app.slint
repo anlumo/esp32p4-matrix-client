@@ -5,10 +5,12 @@ import { KeyboardInput } from "keyboard.slint";
 import { WifiView, Wifi, WifiStep, Network } from "wifi.slint";
 import { LoginView, Login, Nav, Page } from "login.slint";
 import { ChatView, Chat, Backlight, Volume, RoomRow, MessageRow } from "chat.slint";
+import { CallView, CallBadge, Call, CallStep } from "call.slint";
 import { VerifyView, Verify, VerifyStep, TrustLevel, Picture, PeopleView, People, Person } from "verify.slint";
 import { DoNotDisturb, StatusArea } from "status.slint";
 
 export { Wifi, WifiStep, Network, KeyboardInput, Glyphs, Login, Nav, Page, Chat, RoomRow, MessageRow }
+export { Call, CallStep }
 export { Backlight, Volume, DoNotDisturb, Verify, VerifyStep, TrustLevel, Picture, People, Person }
 
 export component App inherits Window {
@@ -25,6 +27,9 @@ export component App inherits Window {
     if Nav.page == Page.verify: VerifyView { }
     if Nav.page == Page.people: PeopleView { }
 
+    // On top, so that a call does not disturb what is there.
+    if Call.step != CallStep.none && Call.small && Nav.page == Page.chats: CallBadge { x: 124px; y: 14px; }
+    if Call.open: CallView { }
     // The last one, to be above every page.
     StatusArea {
         x: parent.width - self.width;

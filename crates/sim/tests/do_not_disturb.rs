@@ -7,8 +7,9 @@ use std::rc::Rc;
 use p4m_sim::Sim;
 use p4m_ui::slint::{Color, ComponentHandle, ModelRc, VecModel};
 use p4m_ui::{
-    App, Backlight, Chat, DoNotDisturb, KeyboardInput, Login, MessageRow, Nav, Network, Page,
-    People, Person, Picture, RoomRow, TrustLevel, Verify, VerifyStep, Volume, Wifi, WifiStep,
+    App, Backlight, Call, CallStep, Chat, DoNotDisturb, KeyboardInput, Login, MessageRow, Nav,
+    Network, Page, People, Person, Picture, RoomRow, TrustLevel, Verify, VerifyStep, Volume, Wifi,
+    WifiStep,
 };
 
 /// `StatusArea` in crates/ui/ui/status.slint.
@@ -151,7 +152,34 @@ fn verify(sim: &Sim, step: VerifyStep) {
     verify.set_step(step);
 }
 
-const PAGES: [(&str, Open); 27] = [
+fn call(sim: &Sim, step: CallStep) {
+    chat(sim).set_room("1".into());
+    let call = sim.app.global::<Call>();
+    call.set_name(LONG.into());
+    call.set_others(LONG.into());
+    call.set_news(LONG.into());
+    call.set_state(LONG.into());
+    call.set_duration("1:03:05".into());
+    call.set_small(false);
+    call.set_step(step);
+}
+
+const PAGES: [(&str, Open); 36] = [
+    ("call-incoming", |sim| call(sim, CallStep::Incoming)),
+    ("call-calling", |sim| call(sim, CallStep::Calling)),
+    ("call-waiting", |sim| call(sim, CallStep::Waiting)),
+    ("call-connecting", |sim| call(sim, CallStep::Connecting)),
+    ("call-talking", |sim| call(sim, CallStep::Talking)),
+    ("call-interrupted", |sim| call(sim, CallStep::Interrupted)),
+    ("call-over", |sim| call(sim, CallStep::Over)),
+    ("call-small", |sim| {
+        call(sim, CallStep::Talking);
+        sim.app.global::<Call>().set_small(true);
+    }),
+    ("call-in-room", |sim| {
+        chat(sim).set_room("1".into());
+        sim.app.global::<Call>().set_in_room(2);
+    }),
     ("wifi-scan", |sim| wifi(sim, WifiStep::Scan)),
     ("wifi-list", |sim| wifi(sim, WifiStep::List)),
     ("wifi-password", |sim| wifi(sim, WifiStep::Password)),
@@ -232,6 +260,8 @@ fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
     for (name, open) in PAGES {
         // Fresh, so that nothing is left of the page before.
         sim.app.global::<Nav>().set_page(Page::Login);
+        sim.app.global::<Call>().set_step(CallStep::None);
+        sim.app.global::<Call>().set_in_room(0);
         sim.update();
         open(sim);
         sim.app.global::<DoNotDisturb>().set_on(false);
