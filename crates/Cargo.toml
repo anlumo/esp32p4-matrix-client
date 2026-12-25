@@ -2,7 +2,7 @@
 # it needs the ESP-IDF target and therefore its own workspace.
 [workspace]
 resolver = "2"
-members = ["app", "client", "core", "livekit", "rtc", "ui", "sim"]
+members = ["app", "client", "core", "livekit", "rtc", "sound", "ui", "sim"]
 
 [profile.dev]
 opt-level = 1

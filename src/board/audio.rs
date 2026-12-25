@@ -1,18 +1,25 @@
 //! Loudspeaker (ES8311) and microphones (ES7210), both on one I2S port. The order
 //! and the values of the registers are those of Espressif's `esp_codec_dev`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+// Only the tests make calls so far.
+#![cfg_attr(not(feature = "remote"), allow(dead_code))]
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
 use p4m_core::volume;
+use p4m_sound::{Ear, STEP, VOICE_STEP};
 
 use super::{I2cDevice, check};
 
 /// Samples per second in both directions, always left and right in turns.
-pub const RATE: u32 = 48_000;
+pub use p4m_sound::RATE;
 
 const SPEAKER_ADDRESS: u16 = 0x18;
 const MICROPHONES_ADDRESS: u16 = 0x40;
@@ -21,6 +28,16 @@ const AMPLIFIER: gpio_num_t = gpio_num_t_GPIO_NUM_53;
 const BUFFERS: u32 = 6;
 const BUFFER_FRAMES: u32 = RATE / 200;
 const TIMEOUT_MS: u32 = 1000;
+/// Of these, a call keeps so much filled for the loudspeaker.
+const AHEAD: usize = 2 * STEP;
+/// Opus and the echo canceller put a lot there when they are set up. It is in the PSRAM,
+/// where they were as fast as with stack and data in the internal memory.
+const CALL_STACK: usize = 256 * 1024;
+/// Above drawing and Matrix, below the drivers.
+const CALL_PRIORITY: u8 = 18;
+/// Milliseconds from [`Audio::converse`] through the loudspeaker to the microphones and
+/// back, for the echo canceller. Measured: 23 to 29.
+pub const ECHO_DELAY: i32 = 20;
 
 struct Chip(I2cDevice);
 
@@ -54,6 +71,28 @@ pub struct Audio {
 }
 
 static AUDIO: OnceLock<Audio> = OnceLock::new();
+
+/// Buffers of 5 ms that came too late for the loudspeaker, and that nobody took from the
+/// microphones. The first one also counts while nothing is played.
+static GAPS_OUT: AtomicU32 = AtomicU32::new(0);
+static GAPS_IN: AtomicU32 = AtomicU32::new(0);
+
+pub fn gaps() -> (u32, u32) {
+    (
+        GAPS_OUT.load(Ordering::Relaxed),
+        GAPS_IN.load(Ordering::Relaxed),
+    )
+}
+
+unsafe extern "C" fn count_gap(
+    _: i2s_chan_handle_t,
+    _: *mut i2s_event_data_t,
+    count: *mut core::ffi::c_void,
+) -> bool {
+    // SAFETY: one of the two statics above.
+    unsafe { &*count.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+    false
+}
 
 /// `None` if the chips did not answer at the start.
 pub fn audio() -> Option<&'static Audio> {
@@ -118,6 +157,20 @@ fn open_i2s() -> Result<(Channel, Channel), EspError> {
         config.gpio_cfg.din = gpio_num_t_GPIO_NUM_11;
         check(i2s_channel_init_std_mode(output, &config), "I2S output")?;
         check(i2s_channel_init_std_mode(input, &config), "I2S input")?;
+        let mut events: i2s_event_callbacks_t = core::mem::zeroed();
+        events.on_send_q_ovf = Some(count_gap);
+        let count = (&raw const GAPS_OUT).cast_mut().cast();
+        check(
+            i2s_channel_register_event_callback(output, &events, count),
+            "I2S output",
+        )?;
+        let mut events: i2s_event_callbacks_t = core::mem::zeroed();
+        events.on_recv_q_ovf = Some(count_gap);
+        let count = (&raw const GAPS_IN).cast_mut().cast();
+        check(
+            i2s_channel_register_event_callback(input, &events, count),
+            "I2S input",
+        )?;
         // The output makes the clock for both directions, so it always runs.
         check(i2s_channel_enable(output), "I2S output")?;
     }
@@ -286,6 +339,123 @@ impl Audio {
         }
         Ok(())
     }
+}
+
+impl Audio {
+    /// Both directions at once, in steps of 10 ms: `step` gets what both microphones
+    /// heard and says what to play next, until it returns `false`. It has 10 ms for that
+    /// on average, and about 15 ms once in a while. Run it with [`spawn_call`].
+    ///
+    /// Both directions have the same clock. So a sound always needs the same time from
+    /// here to the microphones, which the echo canceller relies on.
+    pub fn converse(
+        &self,
+        mut step: impl FnMut(&[[i16; 2]; STEP], &mut [i16; STEP]) -> bool,
+    ) -> Result<(), EspError> {
+        let mut heard = [[0; 2]; STEP];
+        let mut both = [[0; 2]; STEP];
+        self.listen(true)?;
+        self.amplifier(true);
+        let mut run = || {
+            self.play(&[0; 2 * AHEAD])?;
+            loop {
+                self.record(heard.as_flattened_mut())?;
+                let mut out = [0; STEP];
+                if !step(&heard, &mut out) {
+                    return Ok(());
+                }
+                for (to, sample) in both.iter_mut().zip(out) {
+                    *to = [sample; 2];
+                }
+                self.play(both.as_flattened())?;
+            }
+        };
+        let result = run();
+        self.drain();
+        self.amplifier(false);
+        self.listen(false).and(result)
+    }
+
+    /// The sound of a call, until `listen` returns `false`: `listen` gives the next 10 ms
+    /// for the loudspeaker, `talk` gets the next 10 ms of our voice. Start it in a task
+    /// from [`spawn_call`].
+    ///
+    /// Both run on the other core, where they are more important than drawing: while the
+    /// screen changes a lot, one core cannot do everything in time. That costs another
+    /// 10 ms of delay. The result is how often `listen` was too late.
+    pub fn call(
+        &self,
+        ear: &mut Ear,
+        mut listen: impl FnMut(&mut [i16; STEP]) -> bool + Send,
+        mut talk: impl FnMut(&[i16; VOICE_STEP]) + Send,
+    ) -> Result<u32, EspError> {
+        let (to_loudspeaker, sounds) = channel();
+        let (to_talk, voices) = channel::<[i16; VOICE_STEP]>();
+        let _ = to_loudspeaker.send([0; STEP]);
+        let work = move || {
+            for voice in voices {
+                let mut sound = [0; STEP];
+                if !listen(&mut sound) || to_loudspeaker.send(sound).is_err() {
+                    break;
+                }
+                talk(&voice);
+            }
+        };
+        let mut late = 0;
+        std::thread::scope(|scope| {
+            // Gone at the end, also after an error, and then the other task ends too.
+            let to_talk = to_talk;
+            configure_call(Core::Core0)?;
+            let thread = std::thread::Builder::new()
+                .stack_size(CALL_STACK)
+                .spawn_scoped(scope, work);
+            let _ = ThreadSpawnConfiguration::default().set();
+            if let Err(e) = thread {
+                error!("no task for a call: {e}");
+                return Err(EspError::from_infallible::<ESP_ERR_NO_MEM>());
+            }
+            self.converse(|heard, play| {
+                match sounds.recv_timeout(Duration::from_millis(10)) {
+                    Ok(sound) => *play = sound,
+                    Err(RecvTimeoutError::Timeout) => late += 1,
+                    Err(RecvTimeoutError::Disconnected) => return false,
+                }
+                // What was late makes the delay longer, so leave something out.
+                if let Some(newest) = sounds.try_iter().last() {
+                    *play = newest;
+                }
+                // The first microphone is enough, both hear the same.
+                let voice = ear.step(&heard.map(|both| both[0]), play);
+                to_talk.send(voice).is_ok()
+            })
+        })?;
+        Ok(late)
+    }
+}
+
+fn configure_call(core: Core) -> Result<(), EspError> {
+    let config = ThreadSpawnConfiguration {
+        stack_size: CALL_STACK,
+        priority: CALL_PRIORITY,
+        pin_to_core: Some(core),
+        stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
+        ..Default::default()
+    };
+    config.set()
+}
+
+/// Start the task for [`Audio::call`], on the core that does not draw.
+pub fn spawn_call<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    configure_call(Core::Core1).map_err(std::io::Error::other)?;
+    let thread = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(CALL_STACK)
+        .spawn(work);
+    let _ = ThreadSpawnConfiguration::default().set();
+    thread
 }
 
 /// A sine with soft ends, on both sides; `loudness` 1.0 is the most there is.
