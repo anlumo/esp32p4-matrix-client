@@ -2,6 +2,7 @@
 //! the sync and the sending in tasks of their own.
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,8 @@ use crate::store::FlashCryptoStore;
 use crate::trust::TrustState;
 
 const SESSION: &str = "login";
+/// Messages that the server may not have yet, by room and transaction ID.
+const OUTBOX: &str = "outbox";
 /// Messages per room in a sync, and per page of older ones.
 const PAGE: u32 = 20;
 /// The first sync has every room: only enough for the list. Opening a room loads
@@ -79,6 +82,17 @@ struct Session {
     token: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Unsent {
+    time: u64,
+    text: String,
+}
+
+/// Start of the keys of all unsent messages of a room.
+fn outbox(room: &RoomId) -> String {
+    format!("{OUTBOX}\0{room}\0")
+}
+
 /// A line of the room list.
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -102,6 +116,9 @@ pub struct Client {
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) rooms: Mutex<BTreeMap<OwnedRoomId, Room>>,
     since: Mutex<Option<String>>,
+    /// Random, but the same if the first sync has to be tried again: then the
+    /// repeated answer is welcome.
+    first_timeout: Duration,
     /// One at a time: requests of the encryption, and encrypted messages.
     outgoing: Mutex<()>,
     pub(crate) sending: Mutex<()>,
@@ -199,6 +216,7 @@ impl Client {
             runtime,
             rooms: Default::default(),
             since: Default::default(),
+            first_timeout: Duration::from_millis(RandomState::new().hash_one(0) % 30_000),
             outgoing: Default::default(),
             sending: Default::default(),
             closed: Default::default(),
@@ -255,6 +273,10 @@ impl Client {
             request.timeout = Some(timeout);
         } else {
             request.filter = Some(filter(FIRST_PAGE).into());
+            // Has no effect here, except that Synapse does not take this for the
+            // first request before a restart and repeat its old answer. The number
+            // of one-time keys in there makes us upload more and more of them.
+            request.timeout = Some(self.first_timeout);
         }
         request.since = since;
         // When two people change something at the same moment, a timeline does not say
@@ -300,6 +322,8 @@ impl Client {
         }
         for id in response.rooms.leave.into_keys() {
             rooms.remove(&id);
+            let unsent = self.kv.scan(&outbox(&id)).into_iter();
+            self.forget_unsent(unsent.map(|(key, _)| key));
             changed.insert(id);
         }
         drop(rooms);
@@ -336,8 +360,17 @@ impl Client {
             _ => Vec::new(),
         };
 
+        // The server has these.
+        let ours = timeline.iter();
+        let ours = ours.filter_map(|(event, _)| event.unsigned.transaction_id.as_ref());
+        self.forget_unsent(ours.map(|transaction| outbox(id) + transaction));
+
         let mut rooms = self.rooms.lock().unwrap();
+        let known = rooms.contains_key(id);
         let room = rooms.entry(id.to_owned()).or_default();
+        if !known {
+            self.restore_unsent(id, room);
+        }
         room.invited = false;
         if !news.summary.heroes.is_empty() {
             let heroes = news.summary.heroes.iter();
@@ -497,6 +530,10 @@ impl Client {
             .filter_map(|event| self.read_event(id, event.json().get()))
             .collect();
 
+        let ours = events.iter();
+        let ours = ours.filter_map(|(event, _)| event.unsigned.transaction_id.as_ref());
+        self.forget_unsent(ours.map(|transaction| outbox(id) + transaction));
+
         let mut rooms = self.rooms.lock().unwrap();
         let Some(room) = rooms.get_mut(id) else {
             return Ok(false);
@@ -628,12 +665,64 @@ impl Client {
 
     /// Send a prepared text. The room's message shows the result.
     pub fn deliver(&self, id: &RoomId, transaction: &str, text: &str) -> Result<()> {
+        // If the power goes now, the text must neither be lost nor arrive twice.
+        if let Err(e) = self.keep_unsent(id, transaction, text) {
+            warn!("keeping an unsent message: {e}");
+        }
         let content = json!({"msgtype": "m.text", "body": text});
         let result = self.send_event(id, "m.room.message", &content, transaction);
+        if result.is_ok() {
+            self.forget_unsent([outbox(id) + transaction]);
+        }
         if let Some(room) = self.rooms.lock().unwrap().get_mut(id) {
             room.sent(transaction, result.as_ref().ok().map(String::as_str));
         }
         result.map(|_| ())
+    }
+
+    fn keep_unsent(&self, id: &RoomId, transaction: &str, text: &str) -> Result<()> {
+        let time = self.with_room(id, |room| {
+            let mut messages = room.messages().iter().rev();
+            messages
+                .find(|m| m.transaction.as_deref() == Some(transaction))
+                .map(|m| m.time)
+        });
+        let unsent = Unsent {
+            time: time.flatten().unwrap_or_default(),
+            text: text.into(),
+        };
+        let mut batch = Batch::default();
+        let unsent = serde_json::to_vec(&unsent).map_err(internal)?;
+        batch.put(outbox(id) + transaction, unsent);
+        self.kv.write(batch).map_err(internal)
+    }
+
+    /// Writes nothing if there are none.
+    fn forget_unsent(&self, keys: impl IntoIterator<Item = String>) {
+        let mut batch = Batch::default();
+        for key in keys {
+            batch.delete(key);
+        }
+        if let Err(e) = self.kv.write(batch) {
+            warn!("unsent messages: {e}");
+        }
+    }
+
+    /// Show what was on its way out when the power went, for the user to send it
+    /// again.
+    fn restore_unsent(&self, id: &RoomId, room: &mut Room) {
+        let prefix = outbox(id);
+        let unsent = self.kv.scan(&prefix).into_iter();
+        let unsent = unsent.filter_map(|(key, value)| {
+            let transaction = key.strip_prefix(&prefix)?.to_string();
+            Some((transaction, serde_json::from_slice::<Unsent>(&value).ok()?))
+        });
+        let mut unsent: Vec<_> = unsent.collect();
+        unsent.sort_by_key(|(_, unsent)| unsent.time);
+        for (transaction, unsent) in unsent {
+            room.sending(&transaction, self.user.as_str(), unsent.time, &unsent.text);
+            room.sent(&transaction, None);
+        }
     }
 
     /// Take a failed text up again, for [`Self::deliver`].
@@ -784,7 +873,14 @@ impl Client {
     pub(crate) fn send_outgoing(&self) -> Result<()> {
         let _outgoing = self.outgoing.lock().unwrap();
         for request in self.block(self.machine.outgoing_requests())? {
-            self.send_request(&request)?;
+            match self.send_request(&request) {
+                // Too many one-time keys on the server are no reason to stop
+                // everything else: these requests come before every message.
+                Err(Error::Server(e)) if e.code == "M_TOO_LARGE" => {
+                    warn!("our keys: {}", e.message)
+                }
+                result => result?,
+            }
         }
         Ok(())
     }

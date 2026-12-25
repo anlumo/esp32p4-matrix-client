@@ -96,14 +96,17 @@ fn not_found(e: &Error) -> bool {
 }
 
 impl Client {
-    /// Whether the user's other devices and contacts can trust this one.
+    /// Whether the user's other devices and contacts can trust this one, and this one
+    /// has checked them. When a verification is cut off near its end, the other device
+    /// may have signed this one already; then it has to be done again.
     pub fn trust(&self) -> Result<Trust> {
         let identity = self.block(self.machine.get_identity(&self.user, None))?;
-        let Some(UserIdentity::Own(_)) = identity else {
+        let Some(UserIdentity::Own(identity)) = identity else {
             return Ok(Trust::NoIdentity);
         };
         let device = self.block(self.machine.get_device(&self.user, &self.device, None))?;
-        Ok(if device.is_some_and(|d| d.is_cross_signed_by_owner()) {
+        let signed = device.is_some_and(|d| d.is_cross_signed_by_owner());
+        Ok(if signed && identity.is_verified() {
             Trust::Verified
         } else {
             Trust::Unverified

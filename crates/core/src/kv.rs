@@ -125,15 +125,20 @@ impl Kv {
     pub fn wipe(&self) -> Result<()> {
         let mut inner = self.0.lock().unwrap();
         inner.entries.clear();
+        // First an empty store that counts, and its half last: at no time a power cut
+        // may bring older entries back.
+        inner.compact()?;
         // Erasing 8 MB takes most of a minute, reading them less than a second, and
         // most of it was never written.
-        let size = inner.flash.size() / SECTOR * SECTOR;
+        let size = inner.half_size();
         let mut block = vec![0; 16 * SECTOR];
-        for start in (0..size).step_by(16 * SECTOR) {
-            let len = block.len().min(size - start);
-            inner.flash.read(start, &mut block[..len])?;
-            if block[..len].iter().any(|b| *b != 0xFF) {
-                inner.flash.erase(start, len)?;
+        for half in [inner.half ^ 1, inner.half] {
+            for start in (0..size).step_by(16 * SECTOR) {
+                let len = block.len().min(size - start);
+                inner.flash.read(half * size + start, &mut block[..len])?;
+                if block[..len].iter().any(|b| *b != 0xFF) {
+                    inner.flash.erase(half * size + start, len)?;
+                }
             }
         }
         inner.generation = 0;
@@ -504,6 +509,30 @@ mod tests {
         let data = flash.data.lock().unwrap().clone();
         assert!(!data.windows(6).any(|w| w == b"SECRET"));
         put(&open(&flash), "b", b"x").unwrap();
+    }
+
+    /// Otherwise a login from before would be back, with keys that must not be used
+    /// again.
+    #[test]
+    fn a_power_cut_while_wiping_brings_nothing_old_back() {
+        let size = 8 * SECTOR;
+        for cut in (0..2 * size).step_by(SECTOR / 2) {
+            let flash = MemoryFlash::new(size);
+            let kv = open(&flash);
+            // Enough to have been in both halves.
+            for i in 0..30 {
+                put(&kv, "login", &[i; 1000]).unwrap();
+            }
+            flash.cut_power_after(Some(cut));
+            let wiped = kv.wipe().is_ok();
+            flash.cut_power_after(None);
+            let login = open(&flash).get("login");
+            assert!(
+                login.is_none() || !wiped && login == Some(vec![29; 1000]),
+                "cut at {cut}: {:?}",
+                login.map(|l| l[0])
+            );
+        }
     }
 
     /// Cut the power at every possible byte of a series of writes, including the
