@@ -237,6 +237,12 @@ impl Room {
             && !self.messages.iter().any(|m| m.id == event.event_id)
             && let Some(message) = self.read(event)
         {
+            // After a restart we may not know yet that it had arrived.
+            if message.transaction.is_some() {
+                let unsent = |m: &Message| m.state != SendState::Sent;
+                self.messages
+                    .retain(|m| !unsent(m) || m.transaction != message.transaction);
+            }
             self.messages.insert(0, message);
         }
     }
@@ -362,8 +368,8 @@ impl Room {
             return;
         };
         match event_id {
-            // The sync can be faster than the answer.
-            Some(_) if message.state == SendState::Sent => {}
+            // The sync can be faster than the answer, or the answer gets lost.
+            _ if message.state == SendState::Sent => {}
             Some(id) => {
                 message.id = id.into();
                 message.state = SendState::Sent;
@@ -572,6 +578,7 @@ mod tests {
             if sync_first {
                 room.add_new(&echo("$1"));
                 room.sent("t1", Some("$1"));
+                room.sent("t1", None);
             } else {
                 room.sent("t1", Some("$1"));
                 room.add_new(&echo("$1"));
@@ -596,6 +603,21 @@ mod tests {
         assert_eq!(room.messages()[0].state, SendState::Sending);
         // It is on its way: a second tap does not send it twice.
         assert_eq!(room.retry("t1"), None);
+    }
+
+    #[test]
+    fn an_unsent_message_that_had_arrived_is_not_shown_twice() {
+        let mut room = Room::default();
+        for transaction in ["t1", "t2"] {
+            room.sending(transaction, "@me:x", 5, transaction);
+            room.sent(transaction, None);
+        }
+        room.add_new(&text("$2", "@a:x", "newer"));
+        let mut arrived = text("$1", "@me:x", "t1");
+        arrived.unsigned.transaction_id = Some("t1".into());
+        room.add_older(&arrived);
+        assert_eq!(bodies(&room), ["t1", "newer", "t2"]);
+        assert_eq!(room.messages()[0].state, SendState::Sent);
     }
 
     #[test]
