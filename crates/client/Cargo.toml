@@ -33,7 +33,9 @@ assert_matches = "1.5"
 matrix-sdk-crypto = { version = "0.21.0", default-features = false, features = ["testing"] }
 matrix-sdk-test = "0.21.0"
 # For the shell. It depends on this crate itself, which only works here.
+p4m-livekit = { path = "../livekit", features = ["pc"] }
 p4m-rtc = { path = "../rtc" }
+ropus = "0.14.0"
 sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 

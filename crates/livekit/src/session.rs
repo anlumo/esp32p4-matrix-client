@@ -131,6 +131,8 @@ struct Remote {
     encrypted: bool,
     participant: String,
     mid: Option<Mid>,
+    /// The index of the key of the last frame.
+    key: Option<u8>,
     /// The last frame was lost or could not be decrypted.
     gap: bool,
     unreadable: bool,
@@ -351,6 +353,11 @@ impl Session {
             Ok(content) => {
                 if std::mem::take(&mut remote.unreadable) {
                     info!("{id} can be decrypted");
+                }
+                let key = data.data.last().copied().filter(|_| self.encrypted);
+                if remote.key != key {
+                    info!("{id} uses key {key:?}");
+                    remote.key = key;
                 }
                 let frame = Frame {
                     id: id.clone(),
@@ -723,6 +730,7 @@ impl Session {
                 encrypted,
                 participant: participant.sid.clone(),
                 mid: None,
+                key: None,
                 gap: false,
                 unreadable: false,
             };

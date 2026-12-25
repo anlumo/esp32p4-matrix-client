@@ -12,6 +12,10 @@ pc = ["dep:tungstenite"]
 name = "livekit"
 required-features = ["pc"]
 
+[[test]]
+name = "measure"
+required-features = ["pc"]
+
 [dependencies]
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 getrandom = "0.4"
