@@ -43,9 +43,15 @@ impl DmaBuffer {
 
     /// To be called after changes by the CPU, before the hardware reads or writes.
     pub fn write_back(&self) {
-        let rc = unsafe { esp_cache_msync(self.start.cast(), self.len, CACHE_TO_MEMORY) };
-        let _ = super::check(rc, "write back the cache");
+        write_back(self);
     }
+}
+
+/// `bytes` have to begin and end with a cache line.
+pub fn write_back(bytes: &[u8]) {
+    let start = bytes.as_ptr().cast_mut().cast();
+    let rc = unsafe { esp_cache_msync(start, bytes.len(), CACHE_TO_MEMORY) };
+    let _ = super::check(rc, "write back the cache");
 }
 
 impl core::ops::Deref for DmaBuffer {

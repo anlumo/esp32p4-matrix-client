@@ -184,7 +184,7 @@ impl Pipeline {
         self.last_preview = start;
         // If the screen is busy with all of them, it gets the next one.
         let drawn = pictures.iter_mut().find_map(|picture| {
-            let result = self.ppa.draw(frame, picture)?;
+            let result = self.ppa.draw(frame.pixels(), picture)?;
             Some(result.map(|()| picture.clone()))
         });
         self.stats.drawing += start.elapsed();
@@ -206,7 +206,7 @@ impl Pipeline {
             encoder.request_key_frame()?;
         }
         let start = Instant::now();
-        self.ppa.turn(frame, upright, encoding.size)?;
+        self.ppa.turn(frame.pixels(), upright, encoding.size)?;
         let turned = Instant::now();
         let packet = encoder.encode(upright, frame.time)?;
         self.stats.turning += turned - start;

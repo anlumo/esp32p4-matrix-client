@@ -48,6 +48,9 @@ pub enum Event {
     /// What the camera sees, to lie on top of the screen.
     #[cfg(feature = "remote")]
     Preview(Option<std::sync::Arc<board::ppa::Picture>>),
+    /// The video of somebody else, to lie on top of the screen.
+    #[cfg(feature = "remote")]
+    Shared(Option<std::sync::Arc<board::ppa::Shared>>),
 }
 
 fn main() {
@@ -107,6 +110,8 @@ fn main() {
                 Event::Matrix(update) => setup.ui.update(update),
                 #[cfg(feature = "remote")]
                 Event::Preview(picture) => screen.set_preview(picture),
+                #[cfg(feature = "remote")]
+                Event::Shared(picture) => screen.set_shared(picture),
                 #[cfg(feature = "remote")]
                 Event::Shot(to) => {
                     let pixels = screen.display.front_buffer();

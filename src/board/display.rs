@@ -6,6 +6,7 @@
 //! half-drawn picture is visible.
 
 use core::ffi::c_void;
+use core::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -13,8 +14,9 @@ use esp_idf_svc::sys::*;
 use log::{info, warn};
 
 use super::check;
+use super::memory::write_back;
 use super::panel_init::ILI9881C_INIT;
-use super::ppa::Picture;
+use super::ppa::{Picture, Ppa, Shared};
 
 /// Size of the glass; the picture is turned by 90 degrees.
 pub const PANEL_W: usize = 720;
@@ -164,7 +166,7 @@ impl Display {
     }
 
     /// Copy a picture into the back buffer. Returns the panel lines it covers.
-    pub fn paint(&mut self, picture: &Picture) -> core::ops::Range<usize> {
+    pub fn paint(&mut self, picture: &Picture) -> Range<usize> {
         let lines = picture.y.min(PANEL_H)..(picture.y + picture.h).min(PANEL_H);
         let columns = picture.x.min(PANEL_W)..(picture.x + picture.w).min(PANEL_W);
         let buffer = self.back_buffer();
@@ -174,9 +176,27 @@ impl Display {
         lines
     }
 
+    /// Let the PPA draw a picture into the back buffer. `changed` are the panel lines
+    /// that were drawn since the last [`Display::show`]. Those of the picture do not count,
+    /// because they are not in the cache.
+    pub fn paint_shared(&mut self, ppa: &Ppa, picture: &Shared, changed: &Range<usize>) {
+        let buffer = self.back_buffer();
+        if !changed.is_empty() {
+            // 32 lines are whole cache lines.
+            let end = changed.end.next_multiple_of(32).min(PANEL_H);
+            let drawn = &buffer[changed.start / 32 * 32 * PANEL_W..end * PANEL_W];
+            // SAFETY: the same memory as bytes.
+            write_back(unsafe {
+                core::slice::from_raw_parts(drawn.as_ptr().cast(), size_of_val(drawn))
+            });
+        }
+        // An error is in the log.
+        let _ = ppa.show(picture, buffer);
+    }
+
     /// Put the back buffer on the glass. Only its panel lines `lines` were
     /// changed and have to be written back from the cache.
-    pub fn show(&mut self, lines: core::ops::Range<usize>) {
+    pub fn show(&mut self, lines: Range<usize>) {
         let rc = unsafe {
             esp_lcd_panel_draw_bitmap(
                 self.panel,
