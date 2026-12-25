@@ -144,7 +144,7 @@ thread_local! {
 }
 
 /// Check certificates against the root certificates of ESP-IDF.
-unsafe extern "C" fn attach_roots(config: *mut c_void) -> esp_err_t {
+pub unsafe extern "C" fn attach_roots(config: *mut c_void) -> esp_err_t {
     let rc = unsafe { esp_crt_bundle_attach(config) };
     if rc == ESP_OK {
         unsafe {
@@ -174,8 +174,13 @@ unsafe extern "C" fn judge(
     0
 }
 
+/// Before a new handshake of this task.
+pub fn forget_faults() {
+    REFUSED.set(0);
+}
+
 /// Why the last handshake was broken off, if the certificate was the reason.
-fn certificate_fault() -> Option<String> {
+pub fn certificate_fault() -> Option<String> {
     let faults = REFUSED.get();
     let known = [
         (MBEDTLS_X509_BADCERT_EXPIRED, "expired"),
@@ -251,7 +256,7 @@ impl Connection {
                 self.set_header(name.as_str(), value.as_bytes())?;
             }
             esp_http_client_set_timeout_ms(self.client, CONNECT_TIMEOUT.as_millis() as i32);
-            REFUSED.set(0);
+            forget_faults();
             let rc = esp_http_client_open(self.client, body.len() as i32);
             if rc != ESP_OK
                 && let Some(fault) = certificate_fault()

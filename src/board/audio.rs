@@ -1,22 +1,19 @@
 //! Loudspeaker (ES8311) and microphones (ES7210), both on one I2S port. The order
 //! and the values of the registers are those of Espressif's `esp_codec_dev`.
 
-// Only the tests make calls so far.
-#![cfg_attr(not(feature = "remote"), allow(dead_code))]
-
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use esp_idf_svc::hal::cpu::Core;
-use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
 use p4m_core::volume;
 use p4m_sound::{Ear, STEP, VOICE_STEP};
 
 use super::{I2cDevice, check};
+use crate::tasks::{SOUND, Task};
 
 /// Samples per second in both directions, always left and right in turns.
 pub use p4m_sound::RATE;
@@ -33,8 +30,6 @@ const AHEAD: usize = 2 * STEP;
 /// Opus and the echo canceller put a lot there when they are set up. It is in the PSRAM,
 /// where they were as fast as with stack and data in the internal memory.
 const CALL_STACK: usize = 256 * 1024;
-/// Above drawing and Matrix, below the drivers.
-const CALL_PRIORITY: u8 = 18;
 /// Milliseconds from [`Audio::converse`] through the loudspeaker to the microphones and
 /// back, for the echo canceller. Measured: 23 to 29.
 pub const ECHO_DELAY: i32 = 20;
@@ -68,6 +63,8 @@ pub struct Audio {
     speaker: Mutex<Chip>,
     microphones: Mutex<Chip>,
     muted: AtomicBool,
+    /// Whoever plays something holds this: a call, ringing or a short tone.
+    playing: Mutex<()>,
 }
 
 static AUDIO: OnceLock<Audio> = OnceLock::new();
@@ -110,6 +107,7 @@ pub fn start(speaker: u32, microphone: u32) -> Result<(), EspError> {
         speaker: Mutex::new(Chip(I2cDevice::new(SPEAKER_ADDRESS)?)),
         microphones: Mutex::new(Chip(I2cDevice::new(MICROPHONES_ADDRESS)?)),
         muted: AtomicBool::new(false),
+        playing: Mutex::new(()),
     };
     check(unsafe { gpio_reset_pin(AMPLIFIER) }, "amplifier pin")?;
     check(
@@ -323,6 +321,28 @@ impl Audio {
         ));
     }
 
+    /// Play what `next` gives in steps of 10 ms, until it returns `false`.
+    pub fn play_while(
+        &self,
+        mut next: impl FnMut(&mut [i16; STEP]) -> bool,
+    ) -> Result<(), EspError> {
+        let _playing = self.playing.lock().unwrap();
+        self.amplifier(true);
+        let mut run = || {
+            loop {
+                let mut out = [0; STEP];
+                if !next(&mut out) {
+                    return Ok(());
+                }
+                self.play(out.map(|sample| [sample; 2]).as_flattened())?;
+            }
+        };
+        let result = run();
+        self.drain();
+        self.amplifier(false);
+        result
+    }
+
     /// Fill `samples` from the microphones; [`Self::listen`] first.
     pub fn record(&self, samples: &mut [i16]) -> Result<(), EspError> {
         EspError::convert(unsafe {
@@ -354,6 +374,7 @@ impl Audio {
     ) -> Result<(), EspError> {
         let mut heard = [[0; 2]; STEP];
         let mut both = [[0; 2]; STEP];
+        let _playing = self.playing.lock().unwrap();
         self.listen(true)?;
         self.amplifier(true);
         let mut run = || {
@@ -405,12 +426,8 @@ impl Audio {
         std::thread::scope(|scope| {
             // Gone at the end, also after an error, and then the other task ends too.
             let to_talk = to_talk;
-            configure_call(Core::Core0)?;
-            let thread = std::thread::Builder::new()
-                .stack_size(CALL_STACK)
-                .spawn_scoped(scope, work);
-            let _ = ThreadSpawnConfiguration::default().set();
-            if let Err(e) = thread {
+            let task = call_task("opus", Core::Core0);
+            if let Err(e) = task.with(|builder| builder.spawn_scoped(scope, work)) {
                 error!("no task for a call: {e}");
                 return Err(EspError::from_infallible::<ESP_ERR_NO_MEM>());
             }
@@ -433,29 +450,20 @@ impl Audio {
     }
 }
 
-fn configure_call(core: Core) -> Result<(), EspError> {
-    let config = ThreadSpawnConfiguration {
-        stack_size: CALL_STACK,
-        priority: CALL_PRIORITY,
-        pin_to_core: Some(core),
-        stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
-        ..Default::default()
-    };
-    config.set()
+fn call_task(name: &str, core: Core) -> Task<'_> {
+    Task {
+        name,
+        stack: CALL_STACK,
+        priority: SOUND,
+        core,
+    }
 }
 
 /// Start the task for [`Audio::call`], on the core that does not draw.
 pub fn spawn_call<T: Send + 'static>(
-    name: &str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<T>> {
-    configure_call(Core::Core1).map_err(std::io::Error::other)?;
-    let thread = std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(CALL_STACK)
-        .spawn(work);
-    let _ = ThreadSpawnConfiguration::default().set();
-    thread
+    call_task("sound", Core::Core1).spawn(work)
 }
 
 /// A sine with soft ends, on both sides; `loudness` 1.0 is the most there is.
@@ -470,14 +478,13 @@ pub fn tone(hz: u32, milliseconds: u32, loudness: f32) -> Vec<i16> {
     (0..frames).flat_map(|i| [sample(i); 2]).collect()
 }
 
-/// A short tone, to hear how loud the speaker is now.
+/// A short tone, to hear how loud the speaker is now. During a call the call shows that.
 pub fn chime() {
-    static PLAYING: AtomicBool = AtomicBool::new(false);
     let Some(audio) = audio() else { return };
-    if PLAYING.swap(true, Ordering::Relaxed) {
-        return;
-    }
     let play = move || {
+        let Ok(_playing) = audio.playing.try_lock() else {
+            return;
+        };
         audio.amplifier(true);
         std::thread::sleep(Duration::from_millis(20));
         if let Err(e) = audio.play(&tone(660, 180, 0.3)) {
@@ -485,11 +492,9 @@ pub fn chime() {
         }
         audio.drain();
         audio.amplifier(false);
-        PLAYING.store(false, Ordering::Relaxed);
     };
     let thread = std::thread::Builder::new().name("chime".into());
     if let Err(e) = thread.stack_size(8192).spawn(play) {
         error!("no thread for a tone: {e}");
-        PLAYING.store(false, Ordering::Relaxed);
     }
 }

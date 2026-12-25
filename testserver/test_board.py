@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Calls between the board and Element Web. Reserve the board first (tools/board.sh). It
+runs a test build and is logged in to the test server.
+
+  test_board.py <ip> long [minutes]    a call from each side, with measurements
+  test_board.py <ip> faults            what can go wrong
+
+The board says a tone instead of what its microphones hear, except in one short part of
+the long calls. The speaker is at 20 %, only until the next restart of the board.
+"""
+import sys
+import time
+from pathlib import Path
+
+from calls import Caller
+from element import new_account, playwright
+from test_media import RECEIVED
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from remote import Board  # noqa: E402
+
+PITCH = 660
+SPEAKER = 20
+ACCEPT, DECLINE, HANG_UP = (810, 582), (470, 582), (640, 630)
+SHRINK, BADGE = (50, 46), (180, 38)
+
+# Round trip in ms, and how long the browser holds our sound back.
+DELAY = """
+async () => {
+  const found = {};
+  for (const connection of window.p4mConnections || []) {
+    if (connection.connectionState === 'closed') continue;
+    for (const s of (await connection.getStats()).values()) {
+      if (s.type === 'candidate-pair' && s.nominated && s.currentRoundTripTime !== undefined)
+        found.trip = Math.round(s.currentRoundTripTime * 1000);
+      if (s.type === 'inbound-rtp' && s.kind === 'audio' && s.jitterBufferEmittedCount) {
+        found.buffer = Math.round(1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount);
+        found.lost = s.packetsLost;
+        found.jitter = Math.round(s.jitter * 1000);
+      }
+    }
+  }
+  return found;
+}
+"""
+
+
+class Display:
+    """The board, by the commands of src/remote/calls.rs."""
+
+    def __init__(self, ip):
+        self.ip = ip
+        self.board = Board(ip)
+
+    def again(self):
+        """A new connection, after the old one was lost."""
+        self.board.s.close()
+        self.board = Board(self.ip)
+
+    def call(self, line):
+        self.board.send("call " + line)
+        head = b""
+        while not head.endswith(b"\n"):
+            head += self.board.receive(1)
+        return self.board.receive(int(head)).decode().strip()
+
+    def tap(self, place):
+        self.board.tap(*place)
+
+    def phase(self):
+        return self.call("state").split(" ", 1)[1]
+
+    def hears(self):
+        """Loudness of the loudspeaker's sound in dB, and whether it is Element's beep."""
+        level, share, _ = self.call("hear").split()
+        return float(level), float(share)
+
+
+def main():
+    display = Display(sys.argv[1])
+    what = sys.argv[2]
+    user = display.call("state").split()[0]
+    assert user.endswith(":p4m.test"), f"not on the test server: {user}"
+    display.call(f"volume {SPEAKER}")
+    display.call(f"tone {PITCH}")
+    with playwright() as p:
+        anna = Caller(p, "anna")
+        try:
+            name = new_account("anna")
+            anna.login(name, name)
+            chat = anna.start_chat(user)
+            anna.until("the invitation", lambda: display.call(f"join {chat}") == "ok")
+            anna.until("the board in the room", lambda: joined(anna, display, chat, user), 60)
+            anna.open(chat)
+            if what == "long":
+                minutes = float(sys.argv[3]) if len(sys.argv) > 3 else 10
+                for start in (element_calls, board_calls):
+                    start(anna, display, chat, user)
+                    long_call(anna, display, minutes)
+                    end(anna, display, chat)
+            else:
+                faults(anna, display, chat, user)
+        except Exception:
+            anna.shot("board-fail")
+            anna.report()
+            raise
+        finally:
+            try:
+                display.call("hangup")
+                display.call("tone 0")
+            finally:
+                anna.close()
+
+
+def joined(anna, display, chat, user):
+    display.call(f"join {chat}")
+    return anna.js("return client.getRoom(arg[0]).getMember(arg[1])?.membership === 'join'",
+                   [chat, user])
+
+
+def element_calls(anna, display, chat, user):
+    begin = time.time()
+    anna.start_call()
+    anna.until("ringing", lambda: display.phase().startswith("Incoming"))
+    print(f"Element calls, the board rings after {time.time() - begin:.1f} s: ok", flush=True)
+    begin = time.time()
+    display.tap(ACCEPT)
+    talk(anna, display, user, begin)
+
+
+def board_calls(anna, display, chat, user):
+    display.call(f"start {chat}")
+    begin = time.time()
+    anna.accept()
+    talk(anna, display, user, begin)
+
+
+def ours(anna):
+    """Our tone in Element."""
+    found = anna.call_frame.evaluate(RECEIVED)
+    return next((s for s in found if s["kind"] == "audio" and s["energy"]
+                 and abs(s["pitch"] - PITCH) < 10), None)
+
+
+def beeps(display):
+    level, share = display.hears()
+    return level > -50 and share > 0.8
+
+
+def talk(anna, display, user, begin):
+    anna.until("talking", lambda: display.phase().startswith("Talking"), 40)
+    anna.until("Element's beeps on the board", lambda: beeps(display), 40)
+    anna.until("our tone in Element", lambda: ours(anna), 40)
+    print(f"both hear each other {time.time() - begin:.1f} s after accepting: ok", flush=True)
+
+
+def long_call(anna, display, minutes):
+    display.call("load")
+    gaps = display.call("gaps").split(" ", 2)
+    first = ours(anna)
+    begin = time.time()
+    silent, count, room = 0, 0, None
+    while time.time() - begin < minutes * 60:
+        anna.page.wait_for_timeout(7_000)
+        count += 1
+        # The other half of the time the call is small and the chats are scrolled.
+        if count % 6 == 3:
+            display.tap(SHRINK)
+        elif count % 6 == 0:
+            display.tap(BADGE)
+        elif count % 6 > 3:
+            for _ in range(4):
+                display.board.drag(200, 600, 200, 200)
+                display.board.drag(200, 200, 200, 600)
+        if not beeps(display):
+            silent += 1
+        if count == 12:
+            room = microphone(anna, display)
+        if count % 6 == 1:
+            now = display.call("gaps").split(" ", 2)
+            print(f"{time.time() - begin:4.0f} s: gaps {int(now[0]) - int(gaps[0])} out"
+                  f" {int(now[1]) - int(gaps[1])} in; {now[2]}\n"
+                  f"        {display.call('load')}\n"
+                  f"        {display.call('sound')}\n"
+                  f"        Element: {anna.call_frame.evaluate(DELAY)}", flush=True)
+    last = ours(anna)
+    assert last, "our tone is gone"
+    made_up = (last["concealed"] - first["concealed"]) / (last["samples"] - first["samples"])
+    print(f"{time.time() - begin:.0f} s: Element got {last['packets'] - first['packets']} packets,"
+          f" energy +{last['energy'] - first['energy']:.2f}, {made_up:.2%} made up;"
+          f" no beep on the board in {silent} of {count} looks; microphone {room}", flush=True)
+    assert display.phase().startswith("Talking")
+
+
+def microphone(anna, display):
+    """What the microphones really hear arrives too. Only its energy is looked at."""
+    display.call("tone 0")
+    anna.page.wait_for_timeout(2_000)
+    energy = lambda: sum(s["energy"] for s in anna.call_frame.evaluate(RECEIVED))  # noqa: E731
+    before = energy()
+    anna.page.wait_for_timeout(5_000)
+    after, level = energy(), display.call("hear").split()[2]
+    display.call(f"tone {PITCH}")
+    return f"at {level} dB: energy +{after - before:.6f} in 5 s"
+
+
+def end(anna, display, chat):
+    display.tap(HANG_UP)
+    over(anna, display, chat)
+
+
+def over(anna, display, chat):
+    anna.until("end in Element", lambda: not anna.in_call(), 40)
+    anna.until("end on the board", lambda: display.phase().startswith("None"), 60)
+    anna.until("empty call", lambda: not anna.members(chat), 40)
+    print("the call is over on both sides: ok", flush=True)
+
+
+def faults(anna, display, chat, user):
+    anna.start_call()
+    anna.until("ringing", lambda: display.phase().startswith("Incoming"))
+    display.tap(DECLINE)
+    over(anna, display, chat)
+    print("--- we declined: ok", flush=True)
+
+    display.call(f"start {chat}")
+    anna.decline()
+    anna.until("being declined", lambda: "Declined" in display.phase())
+    over(anna, display, chat)
+    print("--- Element declined: ok", flush=True)
+
+    for wait in (0, 300, 1000, 2000):
+        display.call(f"start {chat}")
+        anna.page.wait_for_timeout(wait)
+        display.tap(HANG_UP)
+        anna.until("free screen", lambda: display.phase().startswith("None"), 2)
+        anna.page.wait_for_timeout(3_000)
+        over(anna, display, chat)
+    print("--- hung up while it connects: ok", flush=True)
+
+    anna.start_call()
+    display.call(f"start {chat}")
+    talk(anna, display, user, time.time())
+    end(anna, display, chat)
+    print("--- both called at once: ok", flush=True)
+
+    element_calls(anna, display, chat, user)
+    display.call("offline 10")
+    begin = time.time()
+    anna.page.wait_for_timeout(12_000)
+    reconnect(anna, display)
+    anna.until("talking again", lambda: display.phase().startswith("Talking"), 60)
+    anna.until("Element's beeps again", lambda: beeps(display), 60)
+    before = ours(anna)["packets"]
+    anna.until("our tone again", lambda: (ours(anna) or {}).get("packets", 0) > before + 50, 60)
+    print(f"--- without WiFi for 10 s, sound both ways {time.time() - begin:.0f} s after the"
+          " beginning: ok", flush=True)
+
+    # The page is gone without a goodbye; its server side notices later.
+    anna.context.set_offline(True)
+    begin = time.time()
+    anna.page.goto("about:blank")
+    anna.until("the end", lambda: "Over" in display.phase() or "None" in display.phase(), 90)
+    print(f"--- Element disappeared, the board ends the call after {time.time() - begin:.0f} s: ok",
+          flush=True)
+
+
+def reconnect(anna, display):
+    end_time = time.time() + 60
+    while True:
+        try:
+            return display.again()
+        except OSError:
+            if time.time() > end_time:
+                raise
+            anna.page.wait_for_timeout(500)
+
+
+if __name__ == "__main__":
+    main()

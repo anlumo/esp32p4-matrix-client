@@ -1,0 +1,95 @@
+//! Tests of calls: `call ...` on TCP port 4211, used by testserver/test_board.py. Most of
+//! the commands are those of `p4m_app::commands`. In addition:
+//!
+//! - `tone HZ`: say this tone instead of what the microphone hears; 0 is the microphone
+//! - `volume PERCENT`: of the loudspeaker until the next start; the user's stays stored
+//! - `offline SECONDS`: leave the WiFi for so long
+//! - `hear`: how loud the loudest 10 ms of the last 2 seconds are that the loudspeaker
+//!   got, how much of that is a tone of 400 Hz, and what the microphone hears in dB
+//! - `gaps`: buffers of 5 ms that came too late so far, for the loudspeaker and from the
+//!   microphones; the free memory
+//! - `load`: how busy the tasks were since the last time. It holds up everything for a
+//!   moment, so ask before and after a measurement.
+//!
+//! Answers are a line with the length in bytes, then the text.
+
+use std::io::{self, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use p4m_app::matrix::Matrix;
+use p4m_sound::meter::Meter;
+use p4m_sound::{STEP, VOICE_RATE, VOICE_STEP, level};
+
+use crate::board::audio;
+use crate::board::load::Load;
+
+/// What the made-up microphone of Chromium beeps.
+const BEEP: u32 = 400;
+
+static METER: Mutex<Option<Meter>> = Mutex::new(None);
+static TONE: AtomicU32 = AtomicU32::new(0);
+/// Where the tone is.
+static SAMPLE: AtomicU32 = AtomicU32::new(0);
+/// Of the microphone, in -dB.
+static QUIET: AtomicU32 = AtomicU32::new(120);
+
+pub fn heard(play: &[i16; STEP]) {
+    let mut meter = METER.lock().unwrap();
+    meter.get_or_insert_with(|| Meter::new(BEEP)).step(play);
+}
+
+pub fn voice(voice: &[i16; VOICE_STEP]) -> [i16; VOICE_STEP] {
+    QUIET.store(-level(voice) as u32, Ordering::Relaxed);
+    let pitch = TONE.load(Ordering::Relaxed);
+    if pitch == 0 {
+        return *voice;
+    }
+    let start = SAMPLE.fetch_add(VOICE_STEP as u32, Ordering::Relaxed);
+    std::array::from_fn(|i| {
+        let turn = (start.wrapping_add(i as u32) % VOICE_RATE * pitch % VOICE_RATE) as f32;
+        ((turn / VOICE_RATE as f32 * std::f32::consts::TAU).sin() * 6000.0) as i16
+    })
+}
+
+pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<()> {
+    static LAST: Mutex<Option<Load>> = Mutex::new(None);
+    let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let answer = match what {
+        "tone" => {
+            TONE.store(rest.parse().unwrap_or(0), Ordering::Relaxed);
+            "ok\n".into()
+        }
+        "volume" => {
+            if let (Some(audio), Ok(percent)) = (audio::audio(), rest.parse()) {
+                audio.set_speaker(percent);
+            }
+            "ok\n".into()
+        }
+        "offline" => {
+            crate::wifi::interrupt(Duration::from_secs(rest.parse().unwrap_or(10)));
+            "ok\n".into()
+        }
+        "hear" => {
+            let (level, share) = METER
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or((-120.0, 0.0), |m| m.loudest());
+            let quiet = QUIET.load(Ordering::Relaxed);
+            format!("{level:.1} {share:.2} -{quiet}\n")
+        }
+        "gaps" => {
+            let (out, missed) = audio::gaps();
+            format!("{out} {missed} {}\n", super::memory())
+        }
+        "load" => {
+            let now = Load::now();
+            let last = LAST.lock().unwrap().replace(Load::now());
+            last.map_or("ok".into(), |last| now.since(&last)) + "\n"
+        }
+        _ => p4m_app::commands::command(matrix, line),
+    };
+    write!(to, "{}\n{answer}", answer.len())
+}
