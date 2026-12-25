@@ -1,0 +1,256 @@
+import { Theme } from "theme.slint";
+import { Avatar, IconButton, Icon, Icons, Slider } from "widgets.slint";
+
+export enum CallStep { none, incoming, calling, waiting, connecting, talking, interrupted, over }
+
+export global Call {
+    in property <CallStep> step;
+    // Of the room: the other person, or the group.
+    in property <string> name;
+    in property <string> initials;
+    in property <color> disc;
+    // What is going on, or why it is over.
+    in property <string> state;
+    // The others in the call, if there are several.
+    in property <string> others;
+    in property <string> duration;
+    in property <bool> muted;
+    // Somebody came or left; goes away by itself.
+    in property <string> news;
+    // So many devices are in the call of the open room.
+    in property <int> in-room;
+
+    // The chats are on the screen, and the call only in their corner.
+    in-out property <bool> small;
+    // It covers the whole screen.
+    out property <bool> open: step != CallStep.none && !small;
+
+    callback start();
+    callback accept();
+    callback decline();
+    callback hang-up();
+    // Read why it is over.
+    callback close();
+    callback mute(muted: bool);
+    // The loudspeaker, in percent.
+    in property <int> volume;
+    callback show-volume(percent: int);
+    callback keep-volume(percent: int);
+}
+
+global CallIcons {
+    out property <string> shrink: "M 20 4 L 13 11 M 13 5 L 13 11 L 19 11 M 4 20 L 11 13 M 5 13 L 11 13 L 11 19";
+    out property <string> loud: "M 3 9 L 7 9 L 12 5 L 12 19 L 7 15 L 3 15 Z M 15.5 9 C 17 10.5 17 13.5 15.5 15 M 18 6.5 C 21 9.5 21 14.5 18 17.5";
+}
+
+component Labelled inherits Rectangle {
+    in property <string> text;
+    in property <string> commands;
+    in property <color> face: Theme.raised;
+    in property <color> face-pressed: Theme.raised-pressed;
+    in property <length> size: 80px;
+    callback clicked();
+    width: 180px;
+    height: size + 36px;
+    IconButton {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: root.size;
+        height: root.size;
+        icon-size: root.size * 0.45;
+        commands: root.commands;
+        face: root.face;
+        face-pressed: root.face-pressed;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        y: root.size + 8px;
+        width: parent.width;
+        text: root.text;
+        font-size: Theme.small;
+        color: Theme.muted;
+        horizontal-alignment: center;
+    }
+}
+
+// Who it is and how the call is going. Belongs into the middle of the picture of the
+// others as long as there is none.
+component Person inherits Rectangle {
+    Avatar {
+        x: (parent.width - self.width) / 2;
+        y: 0;
+        width: 160px;
+        initials: Call.initials;
+        disc: Call.disc;
+        font-size: Theme.huge;
+    }
+    Text {
+        y: 188px;
+        width: parent.width;
+        text: Call.name;
+        font-size: Theme.huge;
+        color: Theme.text;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        y: 254px;
+        width: parent.width;
+        text: Call.step == CallStep.talking ? Call.duration : Call.state;
+        font-size: Theme.title;
+        color: Call.step == CallStep.interrupted ? Theme.warning : Theme.muted;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        y: 296px;
+        width: parent.width;
+        text: Call.others;
+        font-size: Theme.body;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component CallView inherits Rectangle {
+    background: Theme.bg;
+    // For the video: our own picture in portrait format gets a column on the right, 9:16.
+    in property <bool> own-video;
+    property <length> own-width: own-video ? 320px : 0px;
+    property <length> bar-height: 148px;
+    property <bool> running: Call.step != CallStep.incoming && Call.step != CallStep.over;
+
+    // What is below must not be touched.
+    TouchArea { clicked => { if (Call.step == CallStep.over) { Call.close(); } } }
+
+    // --- The picture of the others ---
+    stage := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width - root.own-width;
+        height: root.height - root.bar-height;
+        Person {
+            x: 40px;
+            y: (parent.height - self.height) / 2 + 20px;
+            width: parent.width - 80px;
+            height: 330px;
+        }
+        if Call.news != "": Rectangle {
+            y: 24px;
+            width: min(parent.width - 200px, news.preferred-width + 40px);
+            height: 48px;
+            border-radius: 24px;
+            background: Theme.raised;
+            news := Text {
+                x: 20px;
+                width: parent.width - 40px;
+                text: Call.news;
+                font-size: Theme.body;
+                color: Theme.text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    if root.running: IconButton {
+        x: 20px;
+        y: 16px;
+        commands: CallIcons.shrink;
+        clicked => { Call.small = true; }
+    }
+
+    // --- What one can do ---
+    if Call.step == CallStep.incoming: Rectangle {
+        y: parent.height - 190px;
+        height: 150px;
+        Labelled {
+            x: parent.width / 2 - 260px;
+            size: 104px;
+            text: "Ablehnen";
+            commands: Icons.hang-up;
+            face: Theme.danger;
+            face-pressed: Theme.danger-pressed;
+            clicked => { Call.decline(); }
+        }
+        Labelled {
+            x: parent.width / 2 + 80px;
+            size: 104px;
+            text: "Annehmen";
+            commands: Icons.phone;
+            face: Theme.accent;
+            face-pressed: Theme.accent-pressed;
+            clicked => { Call.accept(); }
+        }
+    }
+    if root.running: Rectangle {
+        y: parent.height - root.bar-height;
+        height: root.bar-height;
+        background: Theme.panel;
+        Labelled {
+            x: 60px;
+            y: 18px;
+            text: Call.muted ? "Mikrofon ist aus" : "Mikrofon ist an";
+            commands: Call.muted ? Icons.mic-off : Icons.mic;
+            face: Call.muted ? Theme.danger-pressed : Theme.raised;
+            clicked => { Call.mute(!Call.muted); }
+        }
+        Labelled {
+            y: 18px;
+            text: "Auflegen";
+            commands: Icons.hang-up;
+            face: Theme.danger;
+            face-pressed: Theme.danger-pressed;
+            clicked => { Call.hang-up(); }
+        }
+        Icon {
+            x: parent.width - 480px;
+            y: 44px;
+            commands: CallIcons.loud;
+            color: Theme.muted;
+        }
+        Slider {
+            x: parent.width - 440px;
+            y: 28px;
+            width: 380px;
+            value: Call.volume;
+            moved(value) => { Call.show-volume(round(value)); }
+            released(value) => { Call.keep-volume(round(value)); }
+        }
+        Text {
+            x: parent.width - 440px;
+            y: 106px;
+            width: 380px;
+            text: Call.volume == 0 ? "Lautsprecher aus" : "Lautsprecher " + Call.volume + " %";
+            font-size: Theme.small;
+            color: Theme.muted;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// The way back to the call, in the heading of the chats.
+export component CallBadge inherits Rectangle {
+    width: 130px;
+    height: 48px;
+    border-radius: 24px;
+    background: touch.pressed ? Theme.accent-pressed
+        : Call.step == CallStep.interrupted ? Theme.warning : Theme.accent;
+    Icon {
+        x: 14px;
+        width: 22px;
+        height: 22px;
+        commands: Icons.phone;
+        color: Theme.bg;
+    }
+    Text {
+        x: 42px;
+        width: parent.width - 52px;
+        text: Call.step == CallStep.talking ? Call.duration : "Anruf";
+        font-size: Theme.body;
+        color: Theme.bg;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea { clicked => { Call.small = false; } }
+}

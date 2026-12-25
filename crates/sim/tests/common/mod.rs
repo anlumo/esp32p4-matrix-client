@@ -3,40 +3,24 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use p4m_app::matrix::{Host, Matrix, Update};
+use p4m_app::matrix::{Matrix, Update};
 use p4m_app::ui::Ui;
-use p4m_client::api::Http;
 use p4m_client::client::Client;
 use p4m_core::kv::{Kv, MemoryFlash};
+use p4m_sim::host::PcHost;
 use p4m_sim::Sim;
 use p4m_ui::slint::{ComponentHandle, Model};
 use p4m_ui::{Chat, Nav, Page};
-
-struct PcHost(Sender<Update>);
-
-impl Host for PcHost {
-    fn http(&self) -> Arc<dyn Http> {
-        p4m_client::pc::http()
-    }
-
-    fn spawn(&self, name: &'static str, work: Box<dyn FnOnce() + Send>) {
-        let thread = std::thread::Builder::new().name(name.into());
-        thread.spawn(work).unwrap();
-    }
-
-    fn report(&self, update: Update) {
-        let _ = self.0.send(update);
-    }
-}
 
 pub struct Device {
     pub sim: Sim,
     pub ui: Rc<Ui>,
     pub updates: Receiver<Update>,
+    pub host: Arc<PcHost>,
 }
 
 impl Device {
@@ -114,15 +98,30 @@ pub fn page(sim: &Sim) -> Page {
 
 /// The app with its storage; `show_wifi` is what the WiFi buttons do.
 pub fn device(show_wifi: impl Fn() + 'static) -> (Device, Matrix, Arc<Kv>) {
+    device_as(500, 660, show_wifi)
+}
+
+/// The same with a voice of so many Hz, which expects another one in calls.
+pub fn device_as(
+    voice: u32,
+    other: u32,
+    show_wifi: impl Fn() + 'static,
+) -> (Device, Matrix, Arc<Kv>) {
     let shots = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
     let sim = Sim::new(&shots);
     let kv = store();
     let (tx, updates) = channel();
-    let matrix = Matrix::start(Arc::new(PcHost(tx)), kv.clone(), "live test board".into());
+    let host = PcHost::new(tx, voice, other);
+    let matrix = Matrix::start(host.clone(), kv.clone(), "live test board".into());
     let ui = Ui::new(&sim.app, matrix.clone(), show_wifi);
     matrix.network_is_up();
     ui.proceed();
-    let mut device = Device { sim, ui, updates };
+    let mut device = Device {
+        sim,
+        ui,
+        updates,
+        host,
+    };
     device.sim.update();
     (device, matrix, kv)
 }

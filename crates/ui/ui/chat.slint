@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy, Avatar, Badge, Slider } from "widgets.slint";
 import { Keyboard } from "keyboard.slint";
 import { Nav } from "login.slint";
+import { Call, CallStep } from "call.slint";
 import { Verify, TrustLevel, People } from "verify.slint";
 
 export struct RoomRow {
@@ -392,19 +393,33 @@ export component ChatView inherits Rectangle {
             height: 76px;
             Text {
                 x: 24px;
-                width: parent.width - 48px - (Chat.encrypted ? 40px : 0px);
+                width: parent.width - 100px - (Chat.encrypted ? 40px : 0px) - (Call.in-room > 0 ? 130px : 0px);
                 text: Chat.title;
                 font-size: Theme.title;
                 color: Theme.text;
                 overflow: elide;
             }
             if Chat.encrypted: Icon {
-                x: parent.width - 48px;
+                x: parent.width - 108px - (Call.in-room > 0 ? 130px : 0px);
                 y: 25px;
                 width: 24px;
                 height: 24px;
                 commands: Icons.lock;
                 color: Theme.accent;
+            }
+            if !Chat.invited && Call.in-room == 0: IconButton {
+                x: parent.width - self.width - 10px;
+                commands: Icons.phone;
+                enabled: Call.step == CallStep.none;
+                clicked => { composer.drop-focus(); Call.start(); }
+            }
+            if !Chat.invited && Call.in-room > 0: Button {
+                x: parent.width - self.width - 14px;
+                width: 176px;
+                text: "Mitreden (" + Call.in-room + ")";
+                kind: ButtonKind.primary;
+                enabled: Call.step == CallStep.none || Call.step == CallStep.over;
+                clicked => { composer.drop-focus(); Call.start(); }
             }
             Rectangle {
                 y: parent.height - 1px;
@@ -420,6 +435,7 @@ export component ChatView inherits Rectangle {
         // Touching the messages puts the keyboard away.
         if root.typing: TouchArea {
             y: 0;
+            width: parent.width - 200px;
             height: 76px;
             clicked => { composer.drop-focus(); }
         }

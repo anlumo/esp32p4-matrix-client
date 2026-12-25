@@ -14,7 +14,10 @@ use p4m_client::api::{CERTIFICATE, Error, Http, ServerError};
 use p4m_client::client::Client;
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::Kv;
-use ruma::{OwnedRoomId, UserId};
+use p4m_livekit::run::Net;
+use ruma::{OwnedRoomId, RoomId, UserId};
+
+use crate::calls::{Calls, Hearing, Speaking, View};
 
 /// How long the server may hold a request for news.
 const POLL: Duration = Duration::from_secs(30);
@@ -27,6 +30,13 @@ pub trait Host: Send + Sync + 'static {
     fn spawn(&self, name: &'static str, work: Box<dyn FnOnce() + Send>);
     /// Hand an update to the task of the screens.
     fn report(&self, update: Update);
+    /// Connections for the media of calls.
+    fn net(&self) -> Arc<dyn Net>;
+    /// Give a call the loudspeaker and the microphones, in tasks of its own. There is
+    /// only one at a time.
+    fn converse(&self, hearing: Hearing, speaking: Speaking);
+    /// Begin or stop to ring ([`p4m_sound::tones::Tone::Ring`]).
+    fn ring(&self, on: bool);
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +65,8 @@ pub enum Update {
     /// People that were searched for: user ID and name.
     People(Result<Vec<(String, String)>, String>),
     ChatStarted(OwnedRoomId),
+    /// Something about the call is different; `None` when there is none any more.
+    Call(Option<View>),
     /// The login is gone, for a reason if the user did not ask for it.
     LoggedOut(Option<String>),
 }
@@ -84,6 +96,7 @@ enum Command {
     StartChat(String),
     /// Exchange message keys with the backup.
     ExchangeKeys,
+    Decline(p4m_rtc::ring::Call),
     Logout,
 }
 
@@ -100,6 +113,7 @@ struct Shared {
     exchanging: AtomicBool,
     /// What the screens know already.
     reported: Mutex<(Option<(Trust, bool)>, Option<Verification>)>,
+    calls: Arc<Calls>,
 }
 
 /// The screens' side of the Matrix tasks.
@@ -121,6 +135,7 @@ impl Matrix {
             commands,
             exchanging: Default::default(),
             reported: Default::default(),
+            calls: Calls::new(host.clone()),
         });
         let worker = Worker {
             shared: shared.clone(),
@@ -139,6 +154,7 @@ impl Matrix {
         let (count, wake) = &self.shared.network;
         *count.lock().unwrap() += 1;
         wake.notify_all();
+        self.shared.calls.network_is_up();
         self.send(Command::NetworkIsUp);
     }
 
@@ -231,6 +247,45 @@ impl Matrix {
     pub fn logout(&self) {
         self.send(Command::Logout);
     }
+
+    /// Call the others in a room or join their call. What happens then comes as
+    /// [`Update::Call`].
+    pub fn call(&self, room: &RoomId) {
+        if let Some(client) = self.client() {
+            self.shared.calls.start(client, room);
+        }
+    }
+
+    /// Take the call that rings.
+    pub fn accept_call(&self) {
+        if let Some(room) = self.shared.calls.ringing() {
+            self.call(&room);
+        }
+    }
+
+    pub fn decline_call(&self) {
+        if let Some(call) = self.shared.calls.decline() {
+            self.send(Command::Decline(call));
+        }
+    }
+
+    pub fn hang_up(&self) {
+        self.shared.calls.hang_up();
+    }
+
+    /// The others do not hear us.
+    pub fn mute(&self, muted: bool) {
+        self.shared.calls.mute(muted);
+    }
+
+    /// Ring or not, see [`Host::ring`].
+    pub fn ring(&self, on: bool) {
+        self.shared.host.ring(on);
+    }
+
+    pub fn calls(&self) -> &Calls {
+        &self.shared.calls
+    }
 }
 
 impl Shared {
@@ -262,6 +317,7 @@ impl Shared {
             *current = None;
         }
         warn!("the server ended this login");
+        self.calls.close();
         if let Err(e) = client.forget() {
             warn!("erasing the login: {e}");
         }
@@ -347,6 +403,7 @@ fn follow(shared: &Arc<Shared>, client: &Arc<Client>) {
                 } else if !changed.is_empty() {
                     shared.host.report(Update::Changed);
                 }
+                shared.calls.synced(client);
                 shared.report_trust(client);
                 shared.exchange_keys(client);
             }
@@ -518,7 +575,9 @@ impl Worker {
                 }
                 (Ok(()), "")
             }
+            Command::Decline(call) => (call.decline(&client), "Ablehnen hat nicht geklappt"),
             Command::Logout => {
+                self.shared.calls.close();
                 *self.shared.client.lock().unwrap() = None;
                 let result = client.logout();
                 host.report(Update::LoggedOut(None));
@@ -592,7 +651,7 @@ fn find_people(client: &Client, text: &str) -> Result<Vec<(String, String)>, Err
 }
 
 /// For the user. The log has the details.
-fn error_text(error: &Error) -> String {
+pub(crate) fn error_text(error: &Error) -> String {
     match error {
         Error::Offline(e) if e.starts_with(CERTIFICATE) => {
             "Das Zertifikat des Servers ist ungültig".into()
