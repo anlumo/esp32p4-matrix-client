@@ -64,7 +64,7 @@ pub struct Screen {
     /// Where and when a finger came down that has not moved since.
     resting: Cell<Option<(LogicalPosition, Instant)>>,
     /// Lies on top of what Slint draws.
-    preview: Option<Arc<Picture>>,
+    preview: Option<Picture>,
     /// The same with the video of somebody else, below the preview.
     shared: Option<Arc<Shared>>,
     shared_since: Instant,
@@ -155,7 +155,8 @@ impl Screen {
 
     /// The next picture of the camera, or none any more.
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
-    pub fn set_preview(&mut self, picture: Option<Arc<Picture>>) {
+    pub fn set_preview(&mut self, picture: Option<Picture>) {
+        self.need_ppa(picture.is_some());
         self.uncovered |= picture.is_none() && self.preview.is_some();
         let along = self.shared.is_some() && self.shared_since.elapsed() < VIDEO_MOVES;
         if picture.is_none() || !along {
@@ -169,14 +170,18 @@ impl Screen {
     pub fn set_shared(&mut self, picture: Option<Arc<Shared>>) {
         let area = |picture: &Option<Arc<Shared>>| picture.as_ref().map(|p| p.covers);
         self.uncovered |= self.shared.is_some() && area(&self.shared) != area(&picture);
-        if self.ppa.is_none() && picture.is_some() {
-            // An error is in the log.
-            self.ppa = Ppa::new().ok();
-        }
+        self.need_ppa(picture.is_some());
         self.shared_is_new = picture.is_some();
         self.shared = picture;
         self.shared_since = Instant::now();
         self.window.request_redraw();
+    }
+
+    fn need_ppa(&mut self, needed: bool) {
+        if needed && self.ppa.is_none() {
+            // An error is in the log.
+            self.ppa = Ppa::new().ok();
+        }
     }
 
     /// True once per long press.
@@ -199,8 +204,9 @@ impl Screen {
             before
         });
         let display = &mut self.display;
-        let preview = self.preview.as_deref();
-        let shared = self.shared.as_deref().zip(self.ppa.as_ref());
+        let (shared, preview) = (self.shared.as_deref(), self.preview.as_ref());
+        let videos = shared.is_some() || preview.is_some();
+        let ppa = self.ppa.as_ref().filter(|_| videos);
         let uncovered = core::mem::take(&mut self.uncovered);
         let mut drawing = Duration::ZERO;
         let drawn = self.window.clone().draw_if_needed(|renderer| {
@@ -224,21 +230,11 @@ impl Screen {
             let region = renderer.render(pixels, PANEL_W);
             let (top, size) = (region.bounding_box_origin(), region.bounding_box_size());
             let mut lines = top.y as usize..(top.y as usize + size.height as usize).min(PANEL_H);
-            // Always, because the other buffer has an older picture there.
-            if let Some((picture, ppa)) = shared {
-                display.paint_shared(ppa, picture, &lines);
-                if lines.is_empty() {
-                    // Nothing for the cache, but the buffers have to be swapped.
-                    lines = 0..1;
-                }
-            }
-            if let Some(picture) = preview {
-                let covered = display.paint(picture);
-                lines = if lines.is_empty() {
-                    covered
-                } else {
-                    lines.start.min(covered.start)..lines.end.max(covered.end)
-                };
+            // Always, because the other buffer has older pictures there.
+            if let Some(ppa) = ppa {
+                display.paint(ppa, shared, preview, &lines);
+                // Nothing for the cache, but the buffers have to be swapped.
+                lines = 0..1;
             }
             drawing = start.elapsed();
             if !lines.is_empty() {

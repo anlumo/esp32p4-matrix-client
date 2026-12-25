@@ -10,8 +10,10 @@ use super::memory::DmaBuffer;
 /// Without a request there is a key frame after this many pictures, the most that the
 /// encoder can count.
 const KEY_FRAME_EVERY: u8 = 255;
-/// Best and worst quality (quantisation) the rate control may choose.
-const QUALITY: core::ops::RangeInclusive<u8> = 20..=46;
+/// Best and worst quality (quantisation) the rate control may choose. It goes too far in
+/// both directions: with 20 as the best, the noise of a dim room gave pictures of 340 kbit,
+/// and hardly anything was left for the next 15. With 32 they stay below 75.
+const QUALITY: core::ops::RangeInclusive<u8> = 32..=46;
 
 pub struct Packet {
     pub data: Vec<u8>,
@@ -103,6 +105,15 @@ impl Encoder {
         check(
             unsafe { esp_h264_enc_set_bitrate(settings, bits_per_second) },
             "bit rate",
+        )
+    }
+
+    /// How many pictures per second share the bit rate. Counts from the next one on.
+    pub fn set_rate(&mut self, fps: u32) -> Result<(), EspError> {
+        let settings = unsafe { &raw mut (*self.settings).base };
+        check(
+            unsafe { esp_h264_enc_set_fps(settings, fps.clamp(1, 255) as u8) },
+            "picture rate",
         )
     }
 

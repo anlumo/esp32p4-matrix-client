@@ -17,11 +17,12 @@ use super::check;
 use super::memory::DmaBuffer;
 use super::ov5647::{self, Sensor};
 
-pub use super::ov5647::{FPS, HEIGHT, WIDTH};
+pub use super::ov5647::{FPS, LEAST_FPS, Mode};
 
-pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 3 / 2;
-/// One is being filled, one is in use, one waits.
-const BUFFERS: usize = 3;
+/// One is being filled, one is in use, one waits, and the screen has up to two.
+const BUFFERS: usize = 5;
+/// Large pictures take much memory. When all are in use, the next picture is lost.
+const LARGE_BUFFERS: usize = 4;
 
 /// FreeRTOS queue, because the interrupt uses it too.
 struct Queue<T: Copy>(QueueHandle_t, core::marker::PhantomData<T>);
@@ -62,6 +63,7 @@ struct Done {
 }
 
 struct Pool {
+    mode: Mode,
     buffers: Vec<DmaBuffer>,
     free: Queue<usize>,
     done: Queue<Done>,
@@ -84,7 +86,7 @@ unsafe extern "C" fn next_buffer(
     let (mut index, mut woken) = (0_usize, 0);
     if unsafe { xQueueReceiveFromISR(pool.free.0, (&raw mut index).cast(), &mut woken) } == 1 {
         transfer.buffer = pool.buffers[index].start().cast();
-        transfer.buflen = FRAME_BYTES;
+        transfer.buflen = pool.mode.bytes();
     } else {
         pool.lost.fetch_add(1, Ordering::Relaxed);
     }
@@ -120,6 +122,10 @@ impl Frame {
     pub fn pixels(&self) -> &DmaBuffer {
         &self.pool.buffers[self.buffer]
     }
+
+    pub fn mode(&self) -> Mode {
+        self.pool.mode
+    }
 }
 
 impl Drop for Frame {
@@ -140,17 +146,22 @@ unsafe impl Send for Camera {}
 
 impl Camera {
     /// Switch the camera on. The interrupts run on the core of the caller.
-    pub fn start() -> Result<Self, EspError> {
+    pub fn start(mode: Mode, fps: u32) -> Result<Self, EspError> {
         let sensor = Sensor::find()?;
+        let buffers = match mode {
+            Mode::Small => BUFFERS,
+            Mode::Large => LARGE_BUFFERS,
+        };
         let pool = Pool {
-            buffers: (0..BUFFERS)
-                .map(|_| DmaBuffer::new(FRAME_BYTES))
+            mode,
+            buffers: (0..buffers)
+                .map(|_| DmaBuffer::new(mode.bytes()))
                 .collect::<Result<_, _>>()?,
             free: Queue::new()?,
             done: Queue::new()?,
             lost: AtomicU32::new(0),
         };
-        (0..BUFFERS).for_each(|i| pool.free.send(i));
+        (0..buffers).for_each(|i| pool.free.send(i));
         // From here on `drop` cleans up.
         let mut camera = Self {
             sensor,
@@ -164,18 +175,20 @@ impl Camera {
             unsafe { esp_cam_ctlr_start(camera.receiver) },
             "camera receiver",
         )?;
-        camera.sensor.start()?;
-        info!("camera ON, {WIDTH}x{HEIGHT}");
+        camera.sensor.start(mode, fps)?;
+        let (width, height) = (mode.width(), mode.height());
+        info!("camera ON, {width}x{height}, {fps} per second");
         Ok(camera)
     }
 
     /// The supply of the receiver is the one of the display, see [`super::display`].
     fn open_receiver(&mut self) -> Result<(), EspError> {
+        let mode = self.pool.mode;
         unsafe {
             let mut config: esp_cam_ctlr_csi_config_t = core::mem::zeroed();
             config.clk_src = soc_periph_mipi_csi_phy_clk_src_t_MIPI_CSI_PHY_CLK_SRC_DEFAULT;
-            config.h_res = WIDTH as u32;
-            config.v_res = HEIGHT as u32;
+            config.h_res = mode.width() as u32;
+            config.v_res = mode.height() as u32;
             config.data_lane_num = ov5647::LANES;
             config.lane_bit_rate_mbps = ov5647::LANE_RATE;
             // The ISP sits in front of the part that writes to the memory.
@@ -202,6 +215,7 @@ impl Camera {
     /// The values are those of Espressif for this sensor (ov5647_default.json), except
     /// for lens and brightness curve.
     fn open_isp(&mut self) -> Result<(), EspError> {
+        let mode = self.pool.mode;
         unsafe {
             let mut config: esp_isp_processor_cfg_t = core::mem::zeroed();
             config.clk_src = soc_periph_isp_clk_src_t_ISP_CLK_SRC_DEFAULT;
@@ -211,19 +225,23 @@ impl Camera {
             config.output_data_color_type = isp_color_t_ISP_COLOR_YUV420;
             config.yuv_range = isp_color_range_t_ISP_COLOR_RANGE_LIMIT;
             config.yuv_std = isp_yuv_conv_std_t_ISP_YUV_CONV_STD_BT601;
-            config.h_res = WIDTH as u32;
-            config.v_res = HEIGHT as u32;
+            config.h_res = mode.width() as u32;
+            config.v_res = mode.height() as u32;
             config.bayer_order = color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_GBRG;
             check(esp_isp_new_processor(&config, &mut self.isp), "ISP")?;
             check(esp_isp_enable(self.isp), "ISP")?;
 
             let mut noise: esp_isp_bf_config_t = core::mem::zeroed();
-            noise.denoising_level = 5;
+            noise.denoising_level = match mode {
+                // Nothing averages the pixels afterwards. More costs visible detail.
+                Mode::Small => 7,
+                Mode::Large => 5,
+            };
             noise.bf_template = [[1, 2, 1], [2, 4, 2], [1, 2, 1]];
             check(esp_isp_bf_configure(self.isp, &noise), "ISP noise filter")?;
             check(esp_isp_bf_enable(self.isp), "ISP noise filter")?;
 
-            let lens = LensColours::new();
+            let lens = LensColours::new(mode);
             let gains = lens.as_c();
             let config = esp_isp_lsc_config_t {
                 gain_array: (&raw const gains).cast_mut(),
@@ -277,6 +295,16 @@ impl Camera {
         }
     }
 
+    /// Pictures per second, at most [`FPS`].
+    pub fn set_rate(&self, fps: u32) -> Result<(), EspError> {
+        check(
+            self.sensor
+                .set_rate(fps)
+                .map_or_else(|e| e.code(), |()| ESP_OK),
+            "rate of the camera",
+        )
+    }
+
     /// The newest picture; older ones that nobody fetched are left out.
     pub fn next(&self, wait: Duration) -> Option<Frame> {
         let mut frame = None;
@@ -319,19 +347,20 @@ struct LensColours {
 impl LensColours {
     /// The hardware interpolates between points this far apart.
     const GRID: usize = 64;
-    const COLUMNS: usize = (WIDTH - 1) / Self::GRID + 2;
-    const ROWS: usize = (HEIGHT - 1) / Self::GRID + 2;
 
-    fn new() -> Self {
+    fn new(mode: Mode) -> Self {
+        let (width, height) = (mode.width(), mode.height());
+        let columns = (width - 1) / Self::GRID + 2;
+        let rows = (height - 1) / Self::GRID + 2;
         // `r` is the square of the distance from the middle, 1 in the corners. The factors
         // in front keep the mean of a grey picture grey, as the white balance of the
         // sensor left it, and no gain below 1, or bright spots would get a colour.
         let plane = |factor: f32, a: f32, b: f32| {
-            let points = (0..Self::ROWS).flat_map(|y| (0..Self::COLUMNS).map(move |x| (x, y)));
+            let points = (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
             let gain = points.map(|(x, y)| {
-                let x = (x * Self::GRID) as f32 - WIDTH as f32 / 2.0;
-                let y = (y * Self::GRID) as f32 - HEIGHT as f32 / 2.0;
-                let corner = (WIDTH * WIDTH + HEIGHT * HEIGHT) as f32 / 4.0;
+                let x = (x * Self::GRID) as f32 - width as f32 / 2.0;
+                let y = (y * Self::GRID) as f32 - height as f32 / 2.0;
+                let corner = (width * width + height * height) as f32 / 4.0;
                 let r = ((x * x + y * y) / corner).min(1.0);
                 // 8 bits after the point
                 let val = (factor * (1.0 + a * r + b * r * r) * 256.0) as u32;

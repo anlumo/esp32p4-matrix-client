@@ -7,19 +7,27 @@
   remote.py <ip> type <text>           on the keyboard at the bottom of the screen
   remote.py <ip> get <url>             fetch it on the board; the result is in its log
   remote.py <ip> echo <url>            the same with a websocket that echoes
-  remote.py <ip> photo <file.png>      picture of the camera, upright
-  remote.py <ip> video <file.h264> <size> <kbit/s> <preview> <x> <y> <seconds>
+  remote.py <ip> photo <file.png> [width]
+                                       picture of the camera, upright; width of the
+                                       sensor's picture: 1280 or 640
+  remote.py <ip> pictures <file.yuv> <width> <count>
+                                       pictures in a row as the encoder gets them,
+                                       352x640, yuv420p
+  remote.py <ip> video <file.h264> <size> <kbit/s> <preview> <x> <y> <seconds> [fps] [width]
                                        sizes in sixteenths of 720x1280, 0 for none:
                                        4, 8, 12 or 16 for the clip (8 is 352x640),
                                        up to 9 for the preview (4 is 180x320)
-  remote.py <ip> camera <command>      `bitrate <kbit/s>` or `key`, while a video runs
+  remote.py <ip> camera <command>      `bitrate <kbit/s>`, `rate <fps>` or `key`, while a
+                                       video runs
   remote.py <ip> decode <core> <file.ivf>...
                                        how long VP8 takes, and whether the pictures are
                                        those of ffmpeg
-  remote.py <ip> play <file.ivf> <core> <x> <y> <w> <h> <seconds> <own>
+  remote.py <ip> ppa                   how long the jobs of the PPA take
+  remote.py <ip> play <file.ivf> <core> <x> <y> <w> <h> <seconds> <own> [camera]
                                        show it in that part of the screen; own: so many
-                                       test pictures per second as preview and for the
-                                       encoder
+                                       pictures per second as preview and for the encoder,
+                                       from the camera with this width (640 or 1280), or
+                                       a test picture
 
 The camera shows a private room: do not put its pictures into the repository.
 Needs Pillow for `shot`, and ffmpeg for `photo` and `decode`.
@@ -72,19 +80,33 @@ class Board:
             data += part
         return bytes(data)
 
-    def photo(self, path):
-        self.send("camera photo")
+    def line(self):
         head = b""
         while not head.endswith(b"\n"):
             head += self.receive(1)
-        width, height, state = head.decode().split(" ", 2)
-        row = int(width) * 3 // 2
+        return head.decode()
+
+    def planes(self, width, height):
+        row = width * 3 // 2
         # Lines "U Y Y ..." and "V Y Y ..." in turns
-        data = self.receive(row * int(height))
-        y = bytearray(row * int(height) * 2 // 3)
+        data = self.receive(row * height)
+        y = bytearray(row * height * 2 // 3)
         y[0::2], y[1::2] = data[1::3], data[2::3]
         lines = [data[i : i + row : 3] for i in range(0, len(data), row)]
-        planes = bytes(y) + b"".join(lines[0::2]) + b"".join(lines[1::2])
+        return bytes(y) + b"".join(lines[0::2]) + b"".join(lines[1::2])
+
+    def pictures(self, path, width, count):
+        self.send(f"camera pictures {width} {count}")
+        width, height, state = self.line().split(" ", 2)
+        with open(path, "wb") as out:
+            for _ in range(int(count)):
+                out.write(self.planes(int(width), int(height)))
+        print(state.strip())
+
+    def photo(self, path, width="1280"):
+        self.send(f"camera photo {width}")
+        width, height, state = self.line().split(" ", 2)
+        planes = self.planes(int(width), int(height))
         ffmpeg = "ffmpeg -v error -y -f rawvideo -pix_fmt yuv420p -i - -frames:v 1 -vf transpose=cclock".split()
         ffmpeg[4:4] = ["-s", f"{width}x{height}"]
         subprocess.run([*ffmpeg, path], input=planes, check=True)
@@ -92,6 +114,7 @@ class Board:
 
     def video(self, path, *numbers):
         """Next to the packets a .txt with one line each: kind, bytes, times."""
+        numbers += ("30", "0")[len(numbers) - 6 :]
         self.send("camera video " + " ".join(numbers))
         with open(path, "wb") as clip, open(path + ".txt", "w") as log:
             while True:
@@ -110,10 +133,10 @@ class Board:
         self.s.settimeout(900)
         self.send(command)
         self.s.sendall(data)
-        head = b""
-        while not head.endswith(b"\n"):
-            head += self.receive(1)
-        return self.receive(int(head.split()[1])).decode()
+        return self.receive(int(self.line().split()[1])).decode()
+
+    def ppa(self):
+        print(self.ask("video ppa"))
 
     def load(self, path):
         data = Path(path).read_bytes()
@@ -128,6 +151,7 @@ class Board:
 
     def play(self, path, *numbers):
         self.load(path)
+        numbers += ("0",)[len(numbers) - 7 :]
         print(self.ask("video play " + " ".join(numbers)))
 
     def drag(self, x0, y0, x1, y1, ms=300):
@@ -187,14 +211,14 @@ def checksum(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 4:
+    if len(sys.argv) < 3 or len(sys.argv) < 4 and sys.argv[2] != "ppa":
         sys.exit(__doc__)
     board, what, args = Board(sys.argv[1]), sys.argv[2], sys.argv[3:]
     if what in ("get", "echo"):
         board.send(f"{what} {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
-    elif what in ("shot", "type", "photo", "video", "decode", "play"):
+    elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play"):
         getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))

@@ -8,12 +8,15 @@
 //! `video ...` in src/remote/video.rs.
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
-//! - `camera photo`: a line of text, then 1280x720 pixels of YUV 4:2:0 (board/camera.rs),
-//!   as the sensor sees them: on their side
-//! - `camera video SIZE KBITS PREVIEW X Y SECONDS`: sizes in sixteenths of 720x1280, 0 for
-//!   none; SIZE is 4, 8, 12 or 16, PREVIEW up to 9 (the height of the screen); answers
-//!   with records, see `Record`
-//! - `camera bitrate KBITS`, `camera key`: change that video, from another connection
+//! - `camera photo WIDTH`: a line of text, then the pixels of YUV 4:2:0 (board/camera.rs)
+//!   as the sensor sees them: on their side. WIDTH is 640 or 1280, see `Mode`
+//! - `camera pictures WIDTH COUNT`: the same with pictures in a row, as the encoder gets
+//!   them: upright, 352x640
+//! - `camera video SIZE KBITS PREVIEW X Y SECONDS FPS WIDTH`: sizes in sixteenths of
+//!   720x1280, 0 for none; SIZE is 4, 8, 12 or 16, PREVIEW up to 9 (the height of the
+//!   screen); WIDTH 0: as in a call; answers with records, see `Record`
+//! - `camera bitrate KBITS`, `camera rate FPS`, `camera key`: change that video, from
+//!   another connection
 
 pub mod calls;
 mod sound;
@@ -25,14 +28,17 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, TrySendError, channel, sync_chan
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::sys::EspError;
 use log::{info, warn};
 
 use p4m_app::matrix::Matrix;
 
 use crate::Event;
-use crate::board::camera::{Camera, FRAME_BYTES, HEIGHT, WIDTH};
+use crate::board::camera::{Camera, FPS, Frame, Mode};
 use crate::board::h264::Packet;
 use crate::board::load::Load;
+use crate::board::memory::DmaBuffer;
+use crate::board::ppa::{self, Ppa};
 use crate::board::video::{Control, Encoding, Preview, Video};
 
 pub fn start_console(events: Sender<Event>) {
@@ -126,9 +132,21 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
     let numbers: Vec<usize> = words.filter_map(|word| word.parse().ok()).collect();
     let running = VIDEO.lock().unwrap().clone();
     match (what, numbers.as_slice()) {
-        ("photo", []) if running.is_none() => photo(stream)?,
-        ("video", &[size, kbits, preview, x, y, seconds]) => {
-            let result = video(stream, events, (size, kbits), (preview, x, y), seconds);
+        ("photo", &[width]) if running.is_none() => photo(stream, mode(width))?,
+        ("pictures", &[width, count @ 1..=20]) if running.is_none() => {
+            pictures(stream, mode(width), count)?
+        }
+        ("video", &[size, kbits, preview, x, y, seconds, fps, width]) => {
+            let mode = (width > 0).then(|| mode(width));
+            let start = |preview, encoding| Video::start(preview, encoding, fps as u32, mode);
+            let result = video(
+                stream,
+                events,
+                (size, kbits),
+                (preview, x, y),
+                seconds,
+                start,
+            );
             *VIDEO.lock().unwrap() = None;
             let _ = events.send(Event::Preview(None));
             result?;
@@ -136,6 +154,10 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
         ("bitrate", &[kbits]) => running.iter().for_each(|c| {
             info!("camera: {kbits} kbit/s from now on");
             c.set_bitrate(kbits as u32 * 1000);
+        }),
+        ("rate", &[fps]) => running.iter().for_each(|c| {
+            info!("camera: {fps} pictures per second from now on");
+            c.set_rate(fps as u32);
         }),
         ("key", []) => running.iter().for_each(|c| {
             info!("camera: key frame, please");
@@ -146,24 +168,59 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
     Ok(())
 }
 
-fn photo(mut stream: &TcpStream) -> std::io::Result<()> {
-    let camera = Camera::start().map_err(std::io::Error::other)?;
+fn mode(width: usize) -> Mode {
+    if width <= Mode::Small.width() {
+        Mode::Small
+    } else {
+        Mode::Large
+    }
+}
+
+fn settled(mode: Mode) -> std::io::Result<(Camera, Frame)> {
+    let camera = Camera::start(mode, FPS).map_err(std::io::Error::other)?;
     let mut frame = None;
     // Exposure and white balance need a moment.
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
         frame = camera.next(Duration::from_secs(1));
     }
-    let Some(frame) = frame else {
-        return Err(std::io::Error::other("no picture"));
-    };
+    let frame = frame.ok_or_else(|| std::io::Error::other("no picture"))?;
+    Ok((camera, frame))
+}
+
+fn photo(mut stream: &TcpStream, mode: Mode) -> std::io::Result<()> {
+    let (camera, frame) = settled(mode)?;
     let state = camera.state();
     info!("camera: {state}");
-    let pixels = frame.pixels()[..FRAME_BYTES].to_vec();
+    let pixels = frame.pixels()[..mode.bytes()].to_vec();
     drop(frame);
     drop(camera);
-    writeln!(stream, "{WIDTH} {HEIGHT} {state}")?;
+    writeln!(stream, "{} {} {state}", mode.width(), mode.height())?;
     stream.write_all(&pixels)
+}
+
+fn pictures(mut stream: &TcpStream, mode: Mode, count: usize) -> std::io::Result<()> {
+    const SIZE: usize = 8;
+    let (width, height) = ppa::video_size(SIZE);
+    let ppa = Ppa::new().map_err(std::io::Error::other)?;
+    let new = || DmaBuffer::new(width * height * 3 / 2);
+    let mut all = (0..count)
+        .map(|_| new())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(std::io::Error::other)?;
+    let (camera, first) = settled(mode)?;
+    drop(first);
+    for upright in &mut all {
+        let frame = camera.next(Duration::from_secs(1));
+        let frame = frame.ok_or_else(|| std::io::Error::other("no picture"))?;
+        ppa.turn((frame.pixels(), mode), upright, SIZE)
+            .map_err(std::io::Error::other)?;
+    }
+    let state = camera.state();
+    drop(camera);
+    writeln!(stream, "{width} {height} {state}")?;
+    all.iter()
+        .try_for_each(|upright| stream.write_all(&upright[..width * height * 3 / 2]))
 }
 
 /// What the PC gets from a video: 16 bytes (kind, 1 for a key frame, two unused; then
@@ -206,6 +263,7 @@ fn video(
     (size, kbits): (usize, usize),
     (preview, x, y): (usize, usize, usize),
     seconds: usize,
+    start: impl FnOnce(Option<Preview>, Option<Encoding>) -> Result<Video, EspError>,
 ) -> std::io::Result<()> {
     let possible = matches!(size, 0 | 4 | 8 | 12 | 16) && preview <= 9;
     if VIDEO.lock().unwrap().is_some() || !possible {
@@ -249,7 +307,7 @@ fn video(
     // flash in the picture.
     let load = Load::now();
     let mut measured = Instant::now();
-    let video = Video::start(screen, encoding).map_err(std::io::Error::other)?;
+    let video = start(screen, encoding).map_err(std::io::Error::other)?;
     *control.lock().unwrap() = Some(video.control.clone());
     *VIDEO.lock().unwrap() = Some(video.control.clone());
 
@@ -269,6 +327,7 @@ fn video(
     let line = Load::now().since(&load);
     info!("load: {line}; {}", memory());
     Record::Text(line).send(stream)?;
+    Record::Text(video.control.report.lock().unwrap().clone()).send(stream)?;
     drop(video);
     Record::End.send(stream)
 }

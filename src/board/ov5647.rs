@@ -4,8 +4,8 @@
 //!
 //! What it can send (its whole area is 2592x1944): 2592x1944 at 15 pictures per second,
 //! 1920x1080 at 30 (cut out of the middle), 1280x960 at 45 and 640x480 at 90 (whole
-//! area, pixels put together). We use 1280x720 at 30: the full width, 2x2 pixels put
-//! together, without the lines above and below that a 16:9 picture does not show.
+//! area, pixels put together). We use the last two at 30, without the lines above and
+//! below that a 16:9 picture does not show, see [`Mode`].
 
 use std::time::Duration;
 
@@ -17,9 +17,47 @@ use super::I2cDevice;
 const ADDRESS: u16 = 0x36;
 const ID: u16 = 0x5647;
 
-pub const WIDTH: usize = 1280;
-pub const HEIGHT: usize = 720;
+/// Both show exactly the same part of the scene, and have the same time per line, so the
+/// same exposure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// 640x360, for calls: 2x2 pixels put together, and of those every second one in both
+    /// directions. The sensor cannot put more together.
+    Small,
+    /// 1280x720: 2x2 pixels put together.
+    Large,
+}
+
+impl Mode {
+    pub const fn width(self) -> usize {
+        match self {
+            Self::Small => 640,
+            Self::Large => 1280,
+        }
+    }
+
+    pub const fn height(self) -> usize {
+        self.width() * 9 / 16
+    }
+
+    /// YUV 4:2:0
+    pub const fn bytes(self) -> usize {
+        self.width() * self.height() * 3 / 2
+    }
+
+    fn registers(self) -> &'static [(u16, u8)] {
+        match self {
+            Self::Small => SMALL,
+            Self::Large => LARGE,
+        }
+    }
+}
+
+/// The most pictures per second. Fewer are possible, see [`Sensor::set_rate`].
 pub const FPS: u32 = 30;
+pub const LEAST_FPS: u32 = 5;
+/// Independent of the rate.
+const LINES_PER_SECOND: u32 = 1639 * FPS;
 pub const LANES: u8 = 2;
 /// Megabits per second and lane.
 pub const LANE_RATE: i32 = 442;
@@ -28,6 +66,8 @@ const STANDBY: u16 = 0x0100;
 const RESET: u16 = 0x0103;
 const CHIP_ID: u16 = 0x300A;
 const MIPI: u16 = 0x4800;
+/// Per picture, with those that are only time.
+const LINES: u16 = 0x380E;
 
 /// From Espressif's esp_cam_sensor 2.7.0 (1280x960, Apache-2.0), with other values for
 /// what is marked.
@@ -49,12 +89,6 @@ const REGISTERS: &[(u16, u8)] = &[
     // 1796 clocks per line and 1639 lines per picture (changed: 30 pictures per second,
     // which also allows 30 ms of exposure)
     (0x380C, 0x07), (0x380D, 0x04), (0x380E, 0x06), (0x380F, 0x67),
-    (0x3814, 0x31), (0x3815, 0x31),
-    // 1280x720 (changed: lines 252 to 1703 of the area)
-    (0x3808, 0x05), (0x3809, 0x00), (0x380A, 0x02), (0x380B, 0xD0),
-    (0x3800, 0x00), (0x3801, 0x18), (0x3802, 0x00), (0x3803, 0xFC),
-    (0x3804, 0x0A), (0x3805, 0x27), (0x3806, 0x06), (0x3807, 0xA7),
-    (0x3811, 0x04), (0x3813, 0x02),
     (0x3630, 0x2E), (0x3632, 0xE2), (0x3633, 0x23), (0x3634, 0x44), (0x3636, 0x06),
     (0x3620, 0x64), (0x3621, 0xE0), (0x3600, 0x37), (0x3704, 0xA0), (0x3703, 0x5A),
     (0x3715, 0x78), (0x3717, 0x01), (0x3731, 0x02), (0x370B, 0x60), (0x3705, 0x1A),
@@ -67,8 +101,32 @@ const REGISTERS: &[(u16, u8)] = &[
     // wanted brightness: 0x50, 8 % more or less, and the limits for fast changes
     (0x3A0F, 0x56), (0x3A10, 0x49), (0x3A1B, 0x56), (0x3A1E, 0x49), (0x3A11, 0xAC),
     (0x3A1F, 0x24),
-    (0x4001, 0x02), (0x4004, 0x04), (0x4000, 0x09), (0x4837, 0x16),
+    (0x4001, 0x02), (0x4000, 0x09), (0x4837, 0x16),
     (0x3212, 0xA0),
+];
+
+/// Columns 32 to 2591 and lines 256 to 1695 of the area, after the pixels that the
+/// correction of the picture needs around it.
+#[rustfmt::skip]
+const LARGE: &[(u16, u8)] = &[
+    (0x3814, 0x31), (0x3815, 0x31),
+    (0x3808, 0x05), (0x3809, 0x00), (0x380A, 0x02), (0x380B, 0xD0),
+    (0x3800, 0x00), (0x3801, 0x18), (0x3802, 0x00), (0x3803, 0xFC),
+    (0x3804, 0x0A), (0x3805, 0x27), (0x3806, 0x06), (0x3807, 0xA7),
+    (0x3811, 0x04), (0x3813, 0x02),
+    (0x4004, 0x04),
+];
+
+/// The same part. What belongs to the pixels that are left out is from the 640x480 of
+/// Linux (drivers/media/i2c/ov5647.c).
+#[rustfmt::skip]
+const SMALL: &[(u16, u8)] = &[
+    (0x3814, 0x35), (0x3815, 0x35), (0x3708, 0x64), (0x3709, 0x52),
+    (0x3808, 0x02), (0x3809, 0x80), (0x380A, 0x01), (0x380B, 0x68),
+    (0x3800, 0x00), (0x3801, 0x10), (0x3802, 0x00), (0x3803, 0xF8),
+    (0x3804, 0x0A), (0x3805, 0x2F), (0x3806, 0x06), (0x3807, 0xA7),
+    (0x3811, 0x04), (0x3813, 0x02),
+    (0x4004, 0x02),
 ];
 
 pub struct Sensor(I2cDevice);
@@ -97,14 +155,33 @@ impl Sensor {
     }
 
     /// Send pictures. The receiver has to be ready.
-    pub fn start(&self) -> Result<(), EspError> {
+    pub fn start(&self, mode: Mode, fps: u32) -> Result<(), EspError> {
         self.write(STANDBY, 0)?;
         self.write(RESET, 1)?;
         std::thread::sleep(Duration::from_millis(10));
-        REGISTERS.iter().try_for_each(|&(r, v)| self.write(r, v))?;
+        let registers = REGISTERS.iter().chain(mode.registers());
+        for &(register, value) in registers {
+            self.write(register, value)?;
+        }
+        self.set_rate(fps)?;
         // The clock lane rests between the lines.
         self.write(MIPI, 0x24)?;
         self.write(STANDBY, 1)
+    }
+
+    /// With fewer pictures the sensor waits longer after each. That costs nothing: neither
+    /// receiver nor memory have to do with the pictures that are left out. The lines keep
+    /// their time, and so does the exposure.
+    pub fn set_rate(&self, fps: u32) -> Result<(), EspError> {
+        let lines = LINES_PER_SECOND / fps.clamp(LEAST_FPS, FPS);
+        self.write(LINES, (lines >> 8) as u8)?;
+        self.write(LINES + 1, lines as u8)
+    }
+
+    /// Coloured bars instead of the scene, for tests that need not see the room.
+    #[cfg(feature = "remote")]
+    pub fn show_bars(&self) -> Result<(), EspError> {
+        self.write(0x503D, 0x80)
     }
 
     /// No pictures any more; the sensor sleeps.
