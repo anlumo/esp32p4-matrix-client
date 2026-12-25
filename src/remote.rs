@@ -3,7 +3,10 @@
 //!
 //! Commands are lines, on the serial console or on TCP port 4211:
 //! `tap X Y`, `down X Y`, `up`, and only on TCP `shot`, which answers with the
-//! 720x1280 RGB565 pixels of the glass. `get URL` tests the network.
+//! 720x1280 RGB565 pixels of the glass. `get URL` tests the network. `audio ...` is in
+//! src/remote/sound.rs.
+
+mod sound;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -64,6 +67,11 @@ fn serve(events: &Sender<Event>) -> std::io::Result<()> {
                     break;
                 };
                 if let Err(e) = stream.write_all(&pixels) {
+                    warn!("remote control: {e}");
+                    break;
+                }
+            } else if let Some(what) = line.strip_prefix("audio ") {
+                if let Err(e) = sound::command(what, &mut stream) {
                     warn!("remote control: {e}");
                     break;
                 }

@@ -1,10 +1,15 @@
 //! Loudspeaker (ES8311) and microphones (ES7210), both on one I2S port. The order
 //! and the values of the registers are those of Espressif's `esp_codec_dev`.
 
+// Only the tests make calls so far.
+#![cfg_attr(not(feature = "remote"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info};
 use p4m_core::volume;
@@ -12,7 +17,7 @@ use p4m_core::volume;
 use super::{I2cDevice, check};
 
 /// Samples per second in both directions, always left and right in turns.
-pub const RATE: u32 = 48_000;
+pub use p4m_sound::RATE;
 
 const SPEAKER_ADDRESS: u16 = 0x18;
 const MICROPHONES_ADDRESS: u16 = 0x40;
@@ -21,6 +26,11 @@ const AMPLIFIER: gpio_num_t = gpio_num_t_GPIO_NUM_53;
 const BUFFERS: u32 = 6;
 const BUFFER_FRAMES: u32 = RATE / 200;
 const TIMEOUT_MS: u32 = 1000;
+/// Opus and the echo canceller put a lot there when they are set up. It is in the PSRAM,
+/// where they were as fast as with stack and data in the internal memory.
+const CALL_STACK: usize = 256 * 1024;
+/// Above drawing and Matrix, below the drivers.
+const CALL_PRIORITY: u8 = 18;
 
 struct Chip(I2cDevice);
 
@@ -286,6 +296,31 @@ impl Audio {
         }
         Ok(())
     }
+}
+
+fn configure_call(core: Core) -> Result<(), EspError> {
+    let config = ThreadSpawnConfiguration {
+        stack_size: CALL_STACK,
+        priority: CALL_PRIORITY,
+        pin_to_core: Some(core),
+        stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
+        ..Default::default()
+    };
+    config.set()
+}
+
+/// Start the task for a call, on the core that does not draw.
+pub fn spawn_call<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    configure_call(Core::Core1).map_err(std::io::Error::other)?;
+    let thread = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(CALL_STACK)
+        .spawn(work);
+    let _ = ThreadSpawnConfiguration::default().set();
+    thread
 }
 
 /// A sine with soft ends, on both sides; `loudness` 1.0 is the most there is.

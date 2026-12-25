@@ -7,7 +7,16 @@ use crate::{PACKET, RATE, VOICE_RATE, VOICE_STEP};
 /// The longest that one packet can hold, 120 ms.
 pub const LONGEST: usize = 6 * PACKET;
 
-pub struct Encoder(ropus::Encoder);
+// In boxes, because they are too large to be moved around on a small stack.
+pub struct Encoder(Box<ropus::Encoder>);
+
+impl Default for Encoder {
+    /// On the board this takes 4 ms for each packet. With complexity 5 it is 9 ms, and
+    /// below 32 kbit/s there is no room for the copies against losses.
+    fn default() -> Self {
+        Self::new(32_000, 0, 10)
+    }
+}
 
 impl Encoder {
     /// `complexity` is 0 to 10; more sounds a little better and takes more time. `loss`
@@ -26,7 +35,7 @@ impl Encoder {
             .packet_loss_perc(loss)
             .inband_fec(fec)
             .build();
-        Self(encoder.expect("settings of the Opus encoder"))
+        Self(Box::new(encoder.expect("settings of the Opus encoder")))
     }
 
     /// 20 ms at 16 kHz to a packet.
@@ -42,12 +51,13 @@ impl Encoder {
     }
 }
 
-pub struct Decoder(ropus::Decoder);
+pub struct Decoder(Box<ropus::Decoder>);
 
 impl Default for Decoder {
     fn default() -> Self {
         // It also takes packets in stereo and makes one channel from them.
-        Self(ropus::Decoder::new(RATE, Channels::Mono).expect("settings of the Opus decoder"))
+        let decoder = ropus::Decoder::new(RATE, Channels::Mono);
+        Self(Box::new(decoder.expect("settings of the Opus decoder")))
     }
 }
 
