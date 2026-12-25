@@ -13,6 +13,7 @@ const WIFI_PASSWORD: &str = "wifi_psk";
 const BRIGHTNESS: &str = "bright";
 const SPEAKER: &str = "speaker";
 const MICROPHONE: &str = "microphone";
+const DO_NOT_DISTURB: &str = "dnd";
 
 static PARTITION: OnceLock<EspDefaultNvsPartition> = OnceLock::new();
 
@@ -84,6 +85,17 @@ impl Settings {
 
     pub fn microphone(&self) -> u32 {
         self.level(MICROPHONE, 75)
+    }
+
+    pub fn save_do_not_disturb(&self, on: bool) {
+        match self.0.set_u8(DO_NOT_DISTURB, on.into()) {
+            Ok(()) => info!("do not disturb is stored: {on}"),
+            Err(e) => error!("saving {DO_NOT_DISTURB}: {e}"),
+        }
+    }
+
+    pub fn do_not_disturb(&self) -> bool {
+        self.0.get_u8(DO_NOT_DISTURB).ok().flatten() == Some(1)
     }
 
     fn save_level(&self, name: &str, percent: u32) {

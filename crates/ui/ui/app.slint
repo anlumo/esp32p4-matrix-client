@@ -6,9 +6,10 @@ import { WifiView, Wifi, WifiStep, Network } from "wifi.slint";
 import { LoginView, Login, Nav, Page } from "login.slint";
 import { ChatView, Chat, Backlight, Volume, RoomRow, MessageRow } from "chat.slint";
 import { VerifyView, Verify, VerifyStep, TrustLevel, Picture, PeopleView, People, Person } from "verify.slint";
+import { DoNotDisturb, StatusArea } from "status.slint";
 
 export { Wifi, WifiStep, Network, KeyboardInput, Glyphs, Login, Nav, Page, Chat, RoomRow, MessageRow }
-export { Backlight, Volume, Verify, VerifyStep, TrustLevel, Picture, People, Person }
+export { Backlight, Volume, DoNotDisturb, Verify, VerifyStep, TrustLevel, Picture, People, Person }
 
 export component App inherits Window {
     width: 1280px;
@@ -23,4 +24,10 @@ export component App inherits Window {
     if Nav.page == Page.chats: ChatView { }
     if Nav.page == Page.verify: VerifyView { }
     if Nav.page == Page.people: PeopleView { }
+
+    // The last one, to be above every page.
+    StatusArea {
+        x: parent.width - self.width;
+        y: 0;
+    }
 }
