@@ -5,18 +5,22 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use log::info;
 use p4m_client::client::{Client, RoomInfo};
 use p4m_client::room::{Body, Message, Room, SendState};
 use p4m_client::trust::{Trust, Verification};
+use p4m_core::quiet::Cause;
+use p4m_core::sleep::Sleep;
 use p4m_core::{clock, sas};
 use p4m_ui::slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
 use p4m_ui::{
-    App, Call, Chat, Login, MessageRow, Nav, Page, People, Person, Picture, RoomRow, TrustLevel,
-    Verify, VerifyStep, Viewer,
+    App, Call, CallStep, Chat, DoNotDisturb, Login, MessageRow, Nav, Page, People, Person, Picture,
+    RoomRow, TrustLevel, Verify, VerifyStep, Viewer,
 };
 use ruma::{OwnedRoomId, RoomId};
 
 use crate::call_ui::CallUi;
+use crate::calls::Phase;
 use crate::matrix::{Matrix, Update};
 use crate::picture_ui::PictureUi;
 
@@ -49,6 +53,7 @@ pub struct Ui {
     failure: Timer,
     call: Rc<CallUi>,
     pictures: Rc<PictureUi>,
+    sleep: Cell<Sleep>,
 }
 
 impl Ui {
@@ -66,6 +71,7 @@ impl Ui {
             loading_older: Default::default(),
             read: Default::default(),
             failure: Default::default(),
+            sleep: Default::default(),
         });
         app.global::<Nav>().on_show_wifi(show_wifi);
 
@@ -248,6 +254,37 @@ impl Ui {
         self.app().global::<Nav>().set_page(page);
     }
 
+    /// Whether the display is to be dark. It then draws nothing and takes no touches.
+    pub fn is_asleep(&self) -> bool {
+        self.sleep.get().is_asleep()
+    }
+
+    /// The button for the sleep.
+    pub fn press_button(&self) {
+        let step = self.app().global::<Call>().get_step();
+        let mut sleep = self.sleep.get();
+        sleep.press(!matches!(step, CallStep::None | CallStep::Over));
+        self.sleep.set(sleep);
+        self.catch_up();
+    }
+
+    fn wake(&self, cause: Cause) {
+        let quiet = self.app().global::<DoNotDisturb>().get_on();
+        let mut sleep = self.sleep.get();
+        if sleep.wake(cause, quiet) {
+            info!("{cause:?} ends the sleep");
+            self.sleep.set(sleep);
+            self.catch_up();
+        }
+    }
+
+    /// While it sleeps, nobody needs the rows of the chats.
+    fn catch_up(&self) {
+        if !self.is_asleep() {
+            self.show_all();
+        }
+    }
+
     pub fn update(&self, update: Update) {
         let app = self.app();
         let (nav, login, chat) = (
@@ -274,7 +311,8 @@ impl Ui {
                 chat.set_loaded(true);
                 self.show_all();
             }
-            Update::Changed => self.show_all(),
+            Update::Changed => self.catch_up(),
+            Update::Message => self.wake(Cause::Message),
             Update::Online(online) => chat.set_online(online),
             Update::Older(room) => {
                 if self.open.borrow().as_ref() == Some(&room) {
@@ -358,6 +396,11 @@ impl Ui {
                 }
             }
             Update::Call(view) => {
+                match view.as_ref().map(|view| &view.phase) {
+                    None | Some(Phase::Over(_)) => {}
+                    Some(Phase::Incoming) => self.wake(Cause::IncomingCall),
+                    Some(_) => self.wake(Cause::JoinedCall),
+                }
                 self.call.update(view);
                 self.show_room();
             }
@@ -450,17 +493,18 @@ impl Ui {
             })
         });
         match found {
-            Some(true) if app.global::<Nav>().get_page() == Page::Chats => {
-                self.matrix.mark_read(&id);
-            }
-            Some(_) => {}
+            Some(true) => self.matrix.mark_read(&id),
+            Some(false) => {}
             // Left, here or on another device.
             None => self.open_room(None),
         }
     }
 
-    /// Whether the open room has messages that the server does not know as read.
+    /// Whether the user sees messages that the server does not know as read.
     fn unread(&self, room: &Room) -> bool {
+        if self.is_asleep() || self.app().global::<Nav>().get_page() != Page::Chats {
+            return false;
+        }
         let newest = room.messages().last().map_or("", |m| &m.id);
         room.unread > 0 && self.read.replace(newest.into()) != newest
     }

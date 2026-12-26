@@ -250,17 +250,19 @@ impl Room {
         self.edits.clear();
     }
 
-    /// An event at the end of the timeline.
-    pub fn add_new(&mut self, event: &Event) {
+    /// An event at the end of the timeline. Returns whether it is one more message.
+    pub fn add_new(&mut self, event: &Event) -> bool {
+        let mut is_new = false;
         if event.state_key.is_some() {
             self.set_state(event);
         } else if let Some(message) = self.read(event) {
-            self.append(message);
+            is_new = self.append(message);
         }
         if self.messages.len() > MAX_MESSAGES {
             let extra = self.messages.len() - MAX_MESSAGES;
             self.messages.drain(..extra);
         }
+        is_new
     }
 
     /// An event before everything that is loaded.
@@ -332,12 +334,16 @@ impl Room {
         Some(message)
     }
 
-    fn append(&mut self, message: Message) {
+    /// Returns whether it was not there yet.
+    fn append(&mut self, message: Message) -> bool {
         let known = self.messages.iter_mut().find(|m| {
             m.id == message.id || m.transaction.is_some() && m.transaction == message.transaction
         });
         match known {
-            Some(known) => *known = message,
+            Some(known) => {
+                *known = message;
+                false
+            }
             None => {
                 // What is still being sent stays at the end.
                 let sent = self
@@ -345,6 +351,7 @@ impl Room {
                     .iter()
                     .rposition(|m| m.state == SendState::Sent);
                 self.messages.insert(sent.map_or(0, |i| i + 1), message);
+                true
             }
         }
     }
@@ -759,6 +766,20 @@ mod tests {
         room.add_older(&arrived);
         assert_eq!(bodies(&room), ["t1", "newer", "t2"]);
         assert_eq!(room.messages()[0].state, SendState::Sent);
+    }
+
+    #[test]
+    fn only_more_messages_are_new() {
+        let mut room = Room::default();
+        assert!(room.add_new(&text("$1", "@a:x", "one")));
+        assert!(!room.add_new(&text("$1", "@a:x", "one")));
+        assert!(!room.add_new(&edit("$2", "@a:x", "$1", "two")));
+        assert!(!room.add_new(&member("@b:x", "join", None)));
+        let reaction = json!({"type": "m.reaction", "event_id": "$3", "sender": "@b:x"});
+        assert!(!room.add_new(&event(reaction)));
+        // Whatever it is, somebody wrote something.
+        let encrypted = json!({"type": "m.room.encrypted", "event_id": "$4", "sender": "@b:x"});
+        assert!(room.add_new(&event(encrypted)));
     }
 
     #[test]

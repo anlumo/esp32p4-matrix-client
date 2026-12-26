@@ -9,6 +9,7 @@ pub mod picture;
 pub mod portal;
 pub mod quiet;
 pub mod sas;
+pub mod sleep;
 pub mod volume;
 pub mod wifi;
 pub mod wifi_code;
