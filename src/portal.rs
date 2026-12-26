@@ -10,7 +10,7 @@ use log::{info, warn};
 use p4m_core::portal::{Status, answer, is_complete};
 
 use crate::settings::WifiLogin;
-use crate::wifi::{Command, Wifi};
+use crate::wifi::{Command, Wifi, setup_used};
 
 static STATUS: Mutex<Status> = Mutex::new(Status::Waiting);
 /// Counts starts and stops; a server ends when the number is no longer its own.
@@ -74,6 +74,7 @@ fn handle(mut stream: TcpStream, wifi: &Wifi) -> std::io::Result<()> {
         }
         request.extend_from_slice(&buffer[..n]);
     }
+    setup_used();
     let status = STATUS.lock().unwrap().clone();
     let (response, join) = answer(&request, &status);
     if let Some(join) = join {

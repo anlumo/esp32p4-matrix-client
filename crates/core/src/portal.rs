@@ -65,7 +65,14 @@ const FORM: &str = r#"<p>Mit welchem WLAN soll sich das Display verbinden?</p>
 fn status_page(status: &Status) -> String {
     let (body, reload) = match status {
         Status::Waiting => ("Warte auf Name und Passwort…".into(), true),
-        Status::Connecting(ssid) => (format!("Verbinde mit <b>{}</b>…", escape(ssid)), true),
+        Status::Connecting(ssid) => (
+            format!(
+                "Verbinde mit <b>{}</b>… Das kann eine halbe Minute dauern. \
+                 Das Ergebnis steht auch auf dem Display.",
+                escape(ssid)
+            ),
+            true,
+        ),
         Status::Connected(ip) => (
             format!(
                 "Verbunden, Adresse {}. Diese Seite kann geschlossen werden.",
@@ -74,19 +81,25 @@ fn status_page(status: &Status) -> String {
             false,
         ),
         Status::Failed(why) => (
-            format!("{}. <a href=\"/\">Erneut versuchen</a>", escape(why)),
+            format!("{}<br><br><a href=\"/\">Erneut versuchen</a>", escape(why)),
             false,
         ),
     };
     page(&format!("<p>{body}</p>"), reload)
 }
 
+/// Looks for news every 2 s. The setup network can be away for a moment while the
+/// display joins the other one; a page that reloads itself would then end in an error.
+const RELOAD: &str = r#"<script>const timer=setInterval(async()=>{try{
+const stop=new AbortController();setTimeout(()=>stop.abort(),4000);
+const answer=await fetch("/status",{cache:"no-store",signal:stop.signal});
+const news=new DOMParser().parseFromString(await answer.text(),"text/html");
+document.querySelector("main").replaceWith(news.querySelector("main"));
+if(!news.querySelector("script"))clearInterval(timer)}catch(e){}},2000)</script>
+<noscript><meta http-equiv="refresh" content="2"></noscript>"#;
+
 fn page(body: &str, reload: bool) -> String {
-    let reload = if reload {
-        r#"<meta http-equiv="refresh" content="2">"#
-    } else {
-        ""
-    };
+    let reload = if reload { RELOAD } else { "" };
     let html = format!(
         r#"<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">{reload}
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>WLAN einrichten</title>
@@ -191,9 +204,20 @@ mod tests {
     }
 
     #[test]
+    fn only_an_open_result_is_asked_for_again() {
+        let page = |status| answer(b"GET /status HTTP/1.1\r\n\r\n", &status).0;
+        for status in [Status::Waiting, Status::Connecting("a".into())] {
+            assert!(page(status).contains("<script>"));
+        }
+        let failed = page(Status::Failed("Nein".into()));
+        assert!(!failed.contains("<script>") && failed.contains("Erneut versuchen"));
+        assert!(!page(Status::Connected("1.2.3.4".into())).contains("<script>"));
+    }
+
+    #[test]
     fn network_names_are_escaped() {
         let status = Status::Connecting("<script>".into());
         let (response, _) = answer(b"GET /status HTTP/1.1\r\n\r\n", &status);
-        assert!(response.contains("&lt;script&gt;") && !response.contains("<script>"));
+        assert!(response.contains("<b>&lt;script&gt;</b>"));
     }
 }

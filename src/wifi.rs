@@ -31,11 +31,11 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(12);
 /// While the user picks a network, the old one is not tried again.
 const SCAN_PAUSE: Duration = Duration::from_secs(60);
-/// The setup network is open, so it does not stay forever. "Neu suchen" brings it
-/// back.
+/// The setup network is open, so it goes away this long after somebody last used it.
+/// "Neu suchen" brings it back.
 const SETUP_AP_LIFETIME: Duration = Duration::from_secs(300);
 /// Time for the phone to load the page that says it worked.
-const SETUP_AP_GRACE: Duration = Duration::from_secs(8);
+const SETUP_AP_GRACE: Duration = Duration::from_secs(15);
 const MAX_NETWORKS: usize = 20;
 
 pub enum Command {
@@ -76,6 +76,8 @@ enum Message {
     GotIp(String),
     LostIp,
     Disconnected(u16),
+    /// A phone has joined the setup network or looks at its page.
+    SetupUsed,
 }
 
 static MESSAGES: OnceLock<Sender<Message>> = OnceLock::new();
@@ -88,6 +90,11 @@ impl Wifi {
     pub fn send(&self, command: Command) {
         let _ = self.0.send(Message::Command(command));
     }
+}
+
+/// Somebody looks at the page of the setup network.
+pub fn setup_used() {
+    post(Message::SetupUsed);
 }
 
 /// For tests of what happens then.
@@ -139,6 +146,8 @@ struct Task {
     scan_since: Option<Instant>,
     /// When the setup network goes away; `None` while there is none.
     setup_ap_until: Option<Instant>,
+    /// Networks of the last search and their channels, the strongest first.
+    channels: Vec<(String, u8)>,
 }
 
 impl Task {
@@ -195,6 +204,7 @@ impl Task {
             ignore_disconnect_until: Instant::now(),
             scan_since: None,
             setup_ap_until: None,
+            channels: Vec::new(),
         })
     }
 
@@ -274,6 +284,7 @@ impl Task {
                     self.lost(code);
                 }
             }
+            Message::SetupUsed => self.keep_setup_ap(),
         }
     }
 
@@ -306,6 +317,7 @@ impl Task {
         self.guard.reset();
         self.login = Some(login);
         self.proven = proven;
+        self.keep_setup_ap();
         self.connect();
     }
 
@@ -315,6 +327,11 @@ impl Task {
             let mut config: wifi_config_t = core::mem::zeroed();
             copy(&mut config.sta.ssid, &login.ssid);
             copy(&mut config.sta.password, &login.password);
+            if self.setup_ap_until.is_some() {
+                // The radio is only on one channel at a time. A search through all of
+                // them would take the setup network away from the phone.
+                config.sta.channel = self.channel(&login.ssid);
+            }
             let _ = check(
                 esp_wifi_set_config(wifi_interface_t_WIFI_IF_STA, &mut config),
                 "WiFi login",
@@ -341,6 +358,15 @@ impl Task {
         // Without this the driver tries again by itself.
         self.disconnect();
         let reason = self.guard.failed(code);
+        if let Some(reason) = reason
+            && !self.proven
+            && self.setup_ap_until.is_some()
+        {
+            // Every attempt disturbs the setup network, and the user needs it now to
+            // enter another password.
+            warn!("WiFi attempt failed (code {code}), waiting for another login");
+            return self.report(WifiEvent::Failed(reason));
+        }
         let wait = Duration::from_millis(backoff_ms(self.guard.failures()));
         warn!(
             "WiFi attempt {} failed (code {code}), next one in {wait:?}",
@@ -393,9 +419,11 @@ impl Task {
         found.truncate(count.into());
         found.sort_by_key(|r| core::cmp::Reverse(r.rssi));
         let mut networks: Vec<Network> = Vec::new();
+        self.channels.clear();
         for record in &found {
             let ssid = text(&record.ssid);
             if !ssid.is_empty() && !networks.iter().any(|n| n.ssid == ssid) {
+                self.channels.push((ssid.clone(), record.primary));
                 networks.push(Network {
                     ssid,
                     rssi: record.rssi.into(),
@@ -421,7 +449,25 @@ impl Task {
         let _ = check(unsafe { esp_wifi_set_mode(mode) }, "WiFi mode");
     }
 
+    /// Where the last search found this network, or 0.
+    fn channel(&self, ssid: &str) -> u8 {
+        let mut found = self.channels.iter();
+        found.find(|(name, _)| name == ssid).map_or(0, |(_, c)| *c)
+    }
+
+    /// The setup network is in use. After a success it only stays for the last page.
+    fn keep_setup_ap(&mut self) {
+        if !self.connected
+            && let Some(until) = &mut self.setup_ap_until
+        {
+            *until = Instant::now() + SETUP_AP_LIFETIME;
+        }
+    }
+
     fn start_setup_ap(&mut self) {
+        // It has to move to the channel of the network that the display joins, and not
+        // every phone follows. The strongest one is most likely that of the user.
+        let channel = self.channels.first().map_or(1, |(_, channel)| *channel);
         self.set_mode(wifi_mode_t_WIFI_MODE_APSTA);
         let started = unsafe {
             let mut config: wifi_config_t = core::mem::zeroed();
@@ -429,6 +475,7 @@ impl Task {
             config.ap.ssid_len = self.setup_ssid.len() as u8;
             config.ap.authmode = wifi_auth_mode_t_WIFI_AUTH_OPEN;
             config.ap.max_connection = 4;
+            config.ap.channel = channel;
             check(
                 esp_wifi_set_config(wifi_interface_t_WIFI_IF_AP, &mut config),
                 "setup network",
@@ -441,7 +488,7 @@ impl Task {
             portal::start(self.wifi.clone());
         }
         self.setup_ap_until = Some(Instant::now() + SETUP_AP_LIFETIME);
-        info!("setup network {} is up", self.setup_ssid);
+        info!("setup network {} is up, channel {channel}", self.setup_ssid);
         self.report(WifiEvent::SetupAp(Some(self.setup_ssid.clone())));
     }
 
@@ -475,6 +522,7 @@ unsafe extern "C" fn on_wifi_event(
             post(Message::Disconnected(event.reason.into()));
         }
         wifi_event_t_WIFI_EVENT_SCAN_DONE => post(Message::ScanDone),
+        wifi_event_t_WIFI_EVENT_AP_STACONNECTED => post(Message::SetupUsed),
         _ => {}
     }
 }
