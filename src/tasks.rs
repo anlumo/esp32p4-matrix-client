@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | [`SOUND`] | Opus | echo canceller |
 //! | [`MEDIA`] | | WebRTC and its sockets |
+//! | 5 to 6 | VP8 decoder | camera |
 //! | [`NORMAL`] | drawing | Matrix |
 //!
 //! Pictures of chats are decoded where there is time.
