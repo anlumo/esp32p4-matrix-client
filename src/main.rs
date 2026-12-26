@@ -98,7 +98,7 @@ fn main() {
     let matrix = matrix::start(device_name(), events.clone()).expect("open the storage");
     let wifi = wifi::start(settings, device_name(), events.clone());
     let setup = Setup::new(&screen.app, &wifi, matrix, events);
-    run(screen, &setup, Sleeper::default(), &inbox)
+    run(screen, &setup, Sleeper::new(wifi), &inbox)
 }
 
 fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver<Event>) -> ! {

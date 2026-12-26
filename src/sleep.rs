@@ -9,13 +9,14 @@ use log::{error, info};
 use p4m_core::channel::Sender;
 use p4m_core::sleep::Button;
 use p4m_ui::slint::ComponentHandle;
-use p4m_ui::{Backlight, Wifi, WifiStep};
+use p4m_ui::{Backlight, Wifi as WifiPage, WifiStep};
 
 use crate::Event;
 use crate::board::display::set_backlight;
 use crate::board::{check, touch};
 use crate::screen::Screen;
 use crate::setup::Setup;
+use crate::wifi::{Command, Wifi};
 
 /// "BOOT", next to the USB sockets; low while it is pressed. The USB serial converter can
 /// pull the pin too (schematic of the board).
@@ -75,12 +76,19 @@ fn watch(events: &Sender<Event>) -> Result<(), EspError> {
 }
 
 /// Switches the parts of the board off and on.
-#[derive(Default)]
 pub struct Sleeper {
     asleep: bool,
+    wifi: Wifi,
 }
 
 impl Sleeper {
+    pub fn new(wifi: Wifi) -> Self {
+        Self {
+            asleep: false,
+            wifi,
+        }
+    }
+
     /// Do what was decided. Returns whether it sleeps now. `since` is when the reason
     /// for a change came.
     pub fn follow(&mut self, screen: &mut Screen, setup: &Setup, since: Instant) -> bool {
@@ -101,7 +109,7 @@ impl Sleeper {
     fn fall_asleep(&mut self, screen: &mut Screen) {
         // A finger on the glass would be there forever.
         screen.touch(None);
-        let page = screen.app.global::<Wifi>();
+        let page = screen.app.global::<WifiPage>();
         if page.get_step() == WifiStep::Code {
             // The camera goes off with it. It must not be on while the display is dark.
             page.set_step(WifiStep::List);
@@ -109,9 +117,11 @@ impl Sleeper {
         touch::pause(true);
         set_backlight(0);
         screen.display.sleep();
+        self.wifi.send(Command::SavePower(true));
     }
 
     fn wake_up(&mut self, screen: &mut Screen) {
+        self.wifi.send(Command::SavePower(false));
         let start = Instant::now();
         if let Err(e) = screen.display.wake() {
             // Login and unsent texts are in the flash, and a dark display is of no use.

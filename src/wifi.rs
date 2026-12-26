@@ -43,6 +43,9 @@ pub enum Command {
     Join(WifiLogin),
     /// The user left the setup: go back to the stored network.
     Close,
+    /// The radio may sleep between the beacons of the router. That costs 100 ms and more
+    /// for each packet that arrives.
+    SavePower(bool),
     /// Be without a network for this long.
     #[cfg(feature = "remote")]
     Interrupt(Duration),
@@ -176,7 +179,7 @@ impl Task {
             "WiFi mode",
         )?;
         driver.start()?;
-        // The board has a power supply, and power saving costs 100 ms per packet.
+        // Power saving costs 100 ms per packet.
         let _ = check(
             unsafe { esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) },
             "WiFi power saving",
@@ -244,6 +247,13 @@ impl Task {
                 {
                     self.join(login, true);
                 }
+            }
+            Message::Command(Command::SavePower(on)) => {
+                let how = match on {
+                    true => wifi_ps_type_t_WIFI_PS_MAX_MODEM,
+                    false => wifi_ps_type_t_WIFI_PS_NONE,
+                };
+                let _ = check(unsafe { esp_wifi_set_ps(how) }, "WiFi power saving");
             }
             #[cfg(feature = "remote")]
             Message::Command(Command::Interrupt(time)) => {
