@@ -11,3 +11,4 @@ pub mod quiet;
 pub mod sas;
 pub mod volume;
 pub mod wifi;
+pub mod wifi_code;

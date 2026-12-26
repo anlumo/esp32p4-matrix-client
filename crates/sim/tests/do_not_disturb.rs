@@ -176,7 +176,7 @@ fn video(sim: &Sim, step: CallStep, picture: bool, camera: CallCamera) {
     call.set_camera(camera);
 }
 
-const PAGES: [(&str, Open); 45] = [
+const PAGES: [(&str, Open); 46] = [
     ("video-incoming", |sim| {
         call(sim, CallStep::Incoming);
         sim.app.global::<Call>().set_with_video(true);
@@ -218,6 +218,7 @@ const PAGES: [(&str, Open); 45] = [
     ("wifi-scan", |sim| wifi(sim, WifiStep::Scan)),
     ("wifi-list", |sim| wifi(sim, WifiStep::List)),
     ("wifi-password", |sim| wifi(sim, WifiStep::Password)),
+    ("wifi-code", |sim| wifi(sim, WifiStep::Code)),
     ("wifi-connecting", |sim| wifi(sim, WifiStep::Connecting)),
     ("wifi-success", |sim| wifi(sim, WifiStep::Success)),
     ("wifi-failure", |sim| wifi(sim, WifiStep::Failure)),

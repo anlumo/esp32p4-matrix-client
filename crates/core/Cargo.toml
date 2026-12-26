@@ -8,3 +8,7 @@ description = "Logic of the Matrix client that needs no hardware"
 crc32fast = { version = "1", default-features = false }
 image-webp = "0.2.5"
 png = "0.18"
+quircs = "0.10"
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }

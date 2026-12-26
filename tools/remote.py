@@ -19,6 +19,7 @@
                                        up to 9 for the preview (4 is 180x320)
   remote.py <ip> camera <command>      `bitrate <kbit/s>`, `rate <fps>` or `key`, while a
                                        video runs
+  remote.py <ip> code <file.png>       QR codes in a picture, read as those of the camera
   remote.py <ip> decode <core> <file.ivf>...
                                        how long VP8 takes, and whether the pictures are
                                        those of ffmpeg
@@ -30,7 +31,7 @@
                                        a test picture
 
 The camera shows a private room: do not put its pictures into the repository.
-Needs Pillow for `shot`, and ffmpeg for `photo` and `decode`.
+Needs Pillow for `shot` and `code`, and ffmpeg for `photo` and `decode`.
 """
 import socket
 import struct
@@ -135,6 +136,12 @@ class Board:
         self.s.sendall(data)
         return self.receive(int(self.line().split()[1])).decode()
 
+    def code(self, path):
+        from PIL import Image
+
+        picture = Image.open(path).convert("L")
+        print(self.ask("code %d %d" % picture.size, picture.tobytes()))
+
     def ppa(self):
         print(self.ask("video ppa"))
 
@@ -218,7 +225,7 @@ if __name__ == "__main__":
         board.send(f"{what} {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
-    elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play"):
+    elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play", "code"):
         getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))

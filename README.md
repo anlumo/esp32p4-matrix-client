@@ -5,9 +5,11 @@ video calls with people who use Element. The texts on the screen are in German.
 
 ## What it does
 
-- **WiFi setup** on the screen. Without a stored login there is also a setup network with a web page
-  for a phone, until 5 minutes after its last use. It is open and the page is plain HTTP, so somebody nearby
-  could read the WiFi password while you send it.
+- **WiFi setup** on the screen: pick a network and type the password, or hold up the QR code with which
+  a phone shares its network. The camera is only on while the page for that is open, for two minutes at
+  most. Without a stored login there is also a setup network with a web page for a phone, until 5 minutes
+  after its last use. It is open and the page is plain HTTP, so somebody nearby could read the WiFi
+  password while you send it.
 - **Login** with user name and password.
 - **Chats** with and without end-to-end encryption: read, write, find people, accept invitations. A
   text is stored when you press "Senden". If it could not be sent, it stays in the chat with the
@@ -252,6 +254,8 @@ operates it, `tools/console.py` records its console.
 | Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
+| QR codes need 10 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels | display: made-up pictures, not yet with a phone |
+| No QR codes of networks where everybody has a user name | PC |
 
 **Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,
 the oldest keys that are in the key backup are deleted, down to 45 %, and loaded again when needed.
@@ -261,10 +265,10 @@ unreadable. The display says so once. Tested on the PC.
 **The flash is not encrypted.** Whoever has the board can read the login, the keys and the WiFi password.
 Logging out erases login and keys, but not the WiFi password.
 
-**Not tested:** Element X, the setup network with a phone, the real camera in a long call, and a power
+**Not tested:** Element X, the real camera in a long call, and a power
 cut while the real flash is written (only simulated on the PC). PNG, WebP and pictures in rooms without
 encryption were only tested on the PC. TURN is not implemented. A person has
-tried voice calls on the display; they worked in both directions.
+tried voice and video calls on the display, and the setup network with a phone.
 
 ## Licences
 
@@ -276,6 +280,7 @@ others, look at least at these. Nobody has made a complete list of the dependenc
   every firmware.
 - **`sonora`** with `sonora-simd`, and **`ropus`** (Opus): BSD-3-Clause, their notices have to go along,
   too. See `vendor/sonora-simd/LICENSE`.
+- **`quircs`** (QR codes): MIT.
 - **`eyeball`**: MPL-2.0, the source of our changed copy has to be available.
 - **`matrix-sdk-common`, `matrix-sdk-crypto`**, and `vendor/esp-h264-endless` from Espressif: Apache-2.0. **`str0m-rust-crypto`**: MIT OR Apache-2.0.
 - **Font**, made from Noto Sans and Noto Emoji: SIL Open Font License 1.1, `crates/ui/fonts/OFL.txt`.
