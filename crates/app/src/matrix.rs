@@ -178,6 +178,7 @@ impl Matrix {
     pub fn start(host: Arc<dyn Host>, kv: Arc<Kv>, device_name: String) -> Self {
         let (commands, inbox) = channel();
         let (outbox, texts) = channel();
+        let calls = Calls::new(host.clone());
         let shared = Arc::new(Shared {
             host: host.clone(),
             kv,
@@ -189,8 +190,8 @@ impl Matrix {
             exchanging: Default::default(),
             told_full: Default::default(),
             reported: Default::default(),
-            calls: Calls::new(host.clone()),
-            pictures: Loader::new(host.clone()),
+            pictures: Loader::new(host.clone(), calls.clone()),
+            calls,
         });
         let worker = Worker {
             shared: shared.clone(),

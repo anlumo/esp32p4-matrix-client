@@ -90,7 +90,7 @@ impl Net for EspNet {
             name,
             stack,
             priority,
-            core: Core::Core1,
+            core: Some(Core::Core1),
         };
         let started = task.spawn(move || {
             work();

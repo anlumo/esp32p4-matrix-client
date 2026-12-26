@@ -36,12 +36,14 @@ impl Host for Board {
     }
 
     fn spawn(&self, name: &'static str, work: Box<dyn FnOnce() + Send>) {
-        // As important as drawing, and on the other core.
+        // As important as drawing, and on the other core. During a call that one has less
+        // time, and pictures take long.
+        let core = (name != "pictures").then_some(Core::Core1);
         let task = Task {
             name,
             stack: STACK,
             priority: NORMAL,
-            core: Core::Core1,
+            core,
         };
         let started = task.spawn(move || {
             work();

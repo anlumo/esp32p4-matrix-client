@@ -456,7 +456,7 @@ fn call_task(name: &str, core: Core) -> Task<'_> {
         name,
         stack: CALL_STACK,
         priority: SOUND,
-        core,
+        core: Some(core),
     }
 }
 

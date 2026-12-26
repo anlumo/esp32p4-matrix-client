@@ -7,10 +7,11 @@ use log::warn;
 use p4m_client::client::Client;
 use p4m_client::media::PictureError;
 use p4m_client::room::Image;
-use p4m_core::picture::Pixels;
+use p4m_core::picture::{Pixels, reserve};
 use p4m_ui::slint::SharedPixelBuffer;
 use p4m_ui::slint::platform::software_renderer::Rgb565Pixel;
 
+use crate::calls::Calls;
 use crate::matrix::{Host, Update};
 
 /// In the conversation. One of the sizes that servers have ready.
@@ -28,14 +29,18 @@ impl std::fmt::Debug for Picture {
     }
 }
 
-impl From<Pixels> for Picture {
-    fn from(pixels: Pixels) -> Self {
+impl TryFrom<Pixels> for Picture {
+    type Error = PictureError;
+
+    fn try_from(pixels: Pixels) -> Result<Self, PictureError> {
+        // Slint would end the program without enough memory.
+        drop(reserve::<u16>(pixels.rgb565.len() + 64)?);
         let mut buffer = SharedPixelBuffer::new(pixels.width, pixels.height);
         let to = buffer.make_mut_slice().iter_mut();
         for (to, from) in to.zip(&pixels.rgb565) {
             *to = Rgb565Pixel(*from);
         }
-        Self(buffer)
+        Ok(Self(buffer))
     }
 }
 
@@ -55,13 +60,15 @@ struct Queue {
 
 pub(crate) struct Loader {
     host: Arc<dyn Host>,
+    calls: Arc<Calls>,
     queue: Mutex<Queue>,
 }
 
 impl Loader {
-    pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
+    pub fn new(host: Arc<dyn Host>, calls: Arc<Calls>) -> Arc<Self> {
         Arc::new(Self {
             host,
+            calls,
             queue: Default::default(),
         })
     }
@@ -100,16 +107,21 @@ impl Loader {
             let max = if job.large { LARGE } else { SMALL };
             let picture = job
                 .client
-                .load_picture(&job.image, job.large, max, unit.as_deref());
+                .load_picture(
+                    &job.image,
+                    job.large,
+                    self.calls.view().is_some(),
+                    max,
+                    unit.as_deref(),
+                )
+                .and_then(Picture::try_from);
             if let Err(e) = &picture {
                 warn!("picture: {e}");
             }
             self.host.report(Update::Picture {
                 key: job.key,
                 large: job.large,
-                picture: picture
-                    .map(Picture::from)
-                    .map_err(|e: PictureError| Arc::new(e)),
+                picture: picture.map_err(Arc::new),
             });
         }
     }

@@ -88,7 +88,7 @@ pub fn run(core: Core, seconds: u32) -> String {
         name: "profile",
         stack: 16 * 1024,
         priority: SOUND,
-        core,
+        core: Some(core),
     };
     let samples = task.spawn(move || collect(seconds.clamp(1, 30)));
     let samples = match samples.map(|task| task.join()) {

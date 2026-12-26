@@ -7,6 +7,8 @@
 //! | [`SOUND`] | Opus | echo canceller |
 //! | [`MEDIA`] | | WebRTC and its sockets |
 //! | [`NORMAL`] | drawing | Matrix |
+//!
+//! Pictures of chats are decoded where there is time.
 
 use std::ffi::{CStr, CString};
 use std::io;
@@ -29,7 +31,8 @@ pub struct Task<'a> {
     pub name: &'a str,
     pub stack: usize,
     pub priority: u8,
-    pub core: Core,
+    /// `None`: whichever has time.
+    pub core: Option<Core>,
 }
 
 impl Task<'_> {
@@ -50,7 +53,7 @@ impl Task<'_> {
             name: Some(name),
             stack_size: self.stack,
             priority: self.priority,
-            pin_to_core: Some(self.core),
+            pin_to_core: self.core,
             stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
             ..Default::default()
         };
