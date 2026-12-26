@@ -197,10 +197,9 @@ impl Active {
                 to.videos.skipped.fetch_add(1, Ordering::Relaxed);
                 return to.with_session(|session, _| session.skip_picture());
             }
-            waiting.fetch_add(1, Ordering::Relaxed);
-            let waiting = waiting.clone();
+            let place = Place::take(&waiting);
             to.with_session(move |session, now| {
-                waiting.fetch_sub(1, Ordering::Relaxed);
+                drop(place);
                 session.send_picture(&picture.data, picture.time, now);
             });
         })
@@ -231,6 +230,24 @@ impl Active {
             *self.videos.player.lock().unwrap() = Some((id.clone(), new));
             self.with_session(move |session, _| session.watch(&id, true));
         }
+    }
+}
+
+/// Of a picture that waits for the session. Without a connection nobody ever takes the
+/// picture, and its place has to become free then too: with all of them taken, nothing of
+/// our video was sent until the end of the call.
+struct Place(Arc<AtomicU32>);
+
+impl Place {
+    fn take(waiting: &Arc<AtomicU32>) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting.clone())
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
