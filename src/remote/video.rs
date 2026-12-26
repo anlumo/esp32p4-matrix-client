@@ -230,6 +230,7 @@ fn own_side(events: &Sender<Event>, fps: u32, camera: usize) -> Result<Video> {
     let preview = Preview {
         size: 4,
         position: (1080, 20),
+        spot: false,
         show: Box::new(move |picture| {
             let _ = events.send(Event::Preview(Some(picture)));
         }),

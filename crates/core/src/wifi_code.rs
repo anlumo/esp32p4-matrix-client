@@ -1,8 +1,6 @@
 //! QR codes with the login of a WiFi, as phones show them to share their network:
 //! `WIFI:T:WPA;S:name;P:password;;`.
 
-use quircs::Quirc;
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Code {
     Login {
@@ -14,34 +12,6 @@ pub enum Code {
     Enterprise,
     /// Something else, for example a web address.
     Other,
-}
-
-/// Finds QR codes in pictures. It keeps its memory, which is two bytes per pixel.
-pub struct Reader {
-    quirc: Quirc,
-    size: (usize, usize),
-}
-
-impl Reader {
-    pub fn new(width: usize, height: usize) -> Self {
-        let mut quirc = Quirc::default();
-        quirc.resize(width, height);
-        Self {
-            quirc,
-            size: (width, height),
-        }
-    }
-
-    /// The texts of all codes in a picture, which has one byte per pixel. The squares of a
-    /// code need 3 to 4 pixels.
-    pub fn read(&mut self, pixels: &[u8]) -> Vec<String> {
-        let (width, height) = self.size;
-        let codes = self.quirc.identify(width, height, pixels).flatten();
-        codes
-            .filter_map(|code| code.decode().ok())
-            .map(|code| String::from_utf8_lossy(&code.payload).into_owned())
-            .collect()
-    }
 }
 
 pub fn parse(text: &str) -> Code {
@@ -107,8 +77,6 @@ fn split(text: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use qrcode::{Color, QrCode};
-
     use super::*;
 
     fn login(ssid: &str, password: &str) -> Code {
@@ -160,68 +128,5 @@ mod tests {
         }
         let company = "WIFI:T:WPA2-EAP;S:Firma;E:PEAP;I:anna;P:x;;";
         assert_eq!(parse(company), Code::Enterprise);
-    }
-
-    /// A picture like that of the camera: the code turned by `angle`, `size` pixels per
-    /// module, on a bright phone in a dark room, with soft edges and noise.
-    fn picture(text: &str, size: f32, angle: f32) -> Vec<u8> {
-        const W: usize = 1280;
-        const H: usize = 720;
-        let code = QrCode::new(text).unwrap();
-        let (modules, colors) = (code.width() as i32, code.to_colors());
-        let (sin, cos) = angle.to_radians().sin_cos();
-        let mut noise = 1_u32;
-        let mut pixels = Vec::with_capacity(W * H);
-        for y in 0..H {
-            for x in 0..W {
-                let mut sum = 0;
-                for (dx, dy) in [(0.0, 0.0), (0.7, 0.0), (0.0, 0.7), (0.7, 0.7)] {
-                    let x = (x as f32 + dx - 700.0) / size;
-                    let y = (y as f32 + dy - 340.0) / size;
-                    let half = modules as f32 / 2.0;
-                    let column = (x * cos + y * sin + half).floor() as i32;
-                    let row = (y * cos - x * sin + half).floor() as i32;
-                    let inside = |a: i32, edge: i32| (-edge..modules + edge).contains(&a);
-                    sum += if !inside(column, 4) || !inside(row, 4) {
-                        40
-                    } else if inside(column, 0)
-                        && inside(row, 0)
-                        && colors[(row * modules + column) as usize] == Color::Dark
-                    {
-                        60
-                    } else {
-                        210
-                    };
-                }
-                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                pixels.push((sum / 4 + (noise >> 28) as i32 - 8) as u8);
-            }
-        }
-        pixels
-    }
-
-    #[test]
-    fn codes_are_found_in_pictures() {
-        let text = "WIFI:T:WPA;S:Zuhause mit langem Namen;P:ein-langes-Passwort-2026!;;";
-        let mut reader = Reader::new(1280, 720);
-        for angle in (0..360).step_by(30) {
-            for size in [3.5, 6.0, 12.0] {
-                let found = reader.read(&picture(text, size, angle as f32));
-                assert_eq!(found, [text], "{size} pixels, {angle} degrees");
-            }
-        }
-    }
-
-    #[test]
-    fn nothing_is_found_without_a_code() {
-        let mut reader = Reader::new(1280, 720);
-        assert!(reader.read(&[128; 1280 * 720]).is_empty());
-        let mut noise = 1_u32;
-        let mut pixels = vec![0; 1280 * 720];
-        pixels.fill_with(|| {
-            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (noise >> 24) as u8
-        });
-        assert!(reader.read(&pixels).is_empty());
     }
 }

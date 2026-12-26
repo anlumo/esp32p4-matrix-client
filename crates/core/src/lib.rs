@@ -3,10 +3,12 @@
 
 pub mod channel;
 pub mod clock;
+pub mod exposure;
 pub mod kv;
 pub mod lock;
 pub mod picture;
 pub mod portal;
+pub mod qr;
 pub mod quiet;
 pub mod sas;
 pub mod sleep;

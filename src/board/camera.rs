@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use esp_idf_svc::sys::*;
 use log::{info, warn};
+use p4m_core::exposure::brightness_in_the_middle;
 
 use super::check;
 use super::memory::DmaBuffer;
@@ -23,6 +24,8 @@ pub use super::ov5647::{FPS, LEAST_FPS, Mode};
 const BUFFERS: usize = 5;
 /// Large pictures take much memory. When all are in use, the next picture is lost.
 const LARGE_BUFFERS: usize = 3;
+/// A new exposure is there after so many pictures.
+pub const EXPOSURE_AFTER: u8 = 3;
 
 /// FreeRTOS queue, because the interrupt uses it too.
 struct Queue<T: Copy>(QueueHandle_t, core::marker::PhantomData<T>);
@@ -310,6 +313,22 @@ impl Camera {
                 .map_or_else(|e| e.code(), |()| ESP_OK),
             "rate of the camera",
         )
+    }
+
+    /// The middle of this picture decides about the exposure of the next ones, instead of
+    /// the automatics. Returns whether that changed anything.
+    pub fn expose_for_the_middle(&self, frame: &Frame) -> Result<bool, EspError> {
+        frame.pixels().forget_cached();
+        let mode = frame.mode();
+        let lines = &frame.pixels()[..mode.bytes()];
+        let bright = brightness_in_the_middle(lines, mode.width());
+        let next = self.sensor.exposure()?.next(bright);
+        if let Some(next) = next {
+            self.sensor.expose(next)?;
+            #[cfg(feature = "remote")]
+            info!("camera: the middle is {bright}, now {next:?}");
+        }
+        Ok(next.is_some())
     }
 
     /// The newest picture; older ones that nobody fetched are left out.

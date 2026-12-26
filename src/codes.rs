@@ -9,7 +9,8 @@ use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys::*;
 use log::{error, info, warn};
 use p4m_core::channel::{Sender, channel};
-use p4m_core::wifi_code::{self, Code, Reader};
+use p4m_core::qr::Reader;
+use p4m_core::wifi_code::{self, Code};
 use p4m_ui::slint::ComponentHandle;
 use p4m_ui::{App, Call, CallStep, Nav, Page, Wifi as WifiPage, WifiStep};
 
@@ -37,9 +38,9 @@ pub const READER: Task = Task {
     core: Some(Core::Core1),
 };
 
-/// Pictures of the camera (7 MB), the reader and what it works on. With less than this
+/// Pictures of the camera (6 MB), the reader and what it works on (4 MB). With less than this
 /// free, the next task that wants memory would restart the board.
-const MEMORY: usize = 10 << 20;
+const MEMORY: usize = 11 << 20;
 /// The reader needs a piece like this. Without it the program would end.
 const LARGEST: usize = 3 << 20;
 
@@ -120,6 +121,8 @@ impl CodePage {
         Scanner::start(self.events.clone()).map_err(|e| match e.code() {
             // Right after the last time the memory is still in pieces.
             ESP_ERR_NO_MEM if tries < 2 => "",
+            // The last reader is not done yet.
+            ESP_ERR_INVALID_STATE if tries < 4 => "",
             ESP_ERR_NO_MEM => "Dafür ist gerade zu wenig Speicher frei.",
             // It is in the log.
             _ => "Die Kamera geht gerade nicht.",
@@ -147,7 +150,8 @@ impl CodePage {
 }
 
 /// The brightness from the camera's lines, which are "U Y Y" and "V Y Y" in turns.
-fn copy_grey(frame: &Frame, grey: &mut Vec<u8>) {
+pub fn copy_grey(frame: &Frame, grey: &mut Vec<u8>) {
+    frame.pixels().forget_cached();
     grey.clear();
     for three in frame.pixels()[..frame.mode().bytes()].chunks_exact(3) {
         grey.extend_from_slice(&three[1..]);
@@ -164,6 +168,10 @@ impl Scanner {
     /// What it reads comes as [`Event::Code`]. That can be a login, so it is not logged.
     fn start(events: Sender<Event>) -> Result<Self, EspError> {
         let mut last = LAST.lock().unwrap();
+        // It ends after the picture that it is at. The screens do not wait for that.
+        if last.as_ref().is_some_and(|reader| !reader.is_finished()) {
+            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
+        }
         if last.take().is_some_and(|reader| reader.join().is_err()) {
             error!("the reader of codes failed");
         }
@@ -185,6 +193,8 @@ impl Scanner {
         let preview = Preview {
             size: SIZE,
             position: PLACE,
+            // A phone is much brighter than a room in the evening.
+            spot: true,
             show: Box::new(move |picture: Picture| {
                 if let Ok(mut grey) = empty.try_recv() {
                     copy_grey(&picture.frame, &mut grey);
@@ -196,7 +206,13 @@ impl Scanner {
         let video = Video::start(Some(preview), None, RATE, Some(MODE))?;
         let work = move || {
             while let Ok(grey) = pictures.recv() {
-                for text in reader.read(&grey) {
+                let texts = reader.read(&grey);
+                #[cfg(feature = "remote")]
+                {
+                    let ((marks, codes), read) = (reader.seen(), texts.len());
+                    info!("codes: {marks} corner marks, {codes} codes, {read} of them read");
+                }
+                for text in texts {
                     let _ = events.send(Event::Code(text));
                 }
                 let _ = back.send(grey);
