@@ -12,8 +12,8 @@ use p4m_ui::slint::ComponentHandle;
 use p4m_ui::{Backlight, Wifi, WifiStep};
 
 use crate::Event;
-use crate::board::check;
 use crate::board::display::set_backlight;
+use crate::board::{check, touch};
 use crate::screen::Screen;
 use crate::setup::Setup;
 
@@ -88,29 +88,42 @@ impl Sleeper {
         if asleep != self.asleep {
             self.asleep = asleep;
             if asleep {
-                fall_asleep(screen);
+                self.fall_asleep(screen);
                 info!("asleep after {:?}", since.elapsed());
             } else {
-                wake_up(screen);
+                self.wake_up(screen);
                 info!("awake, first picture after {:?}", since.elapsed());
             }
         }
         asleep
     }
-}
 
-fn fall_asleep(screen: &mut Screen) {
-    // A finger on the glass would be there forever.
-    screen.touch(None);
-    let page = screen.app.global::<Wifi>();
-    if page.get_step() == WifiStep::Code {
-        // The camera goes off with it. It must not be on while the display is dark.
-        page.set_step(WifiStep::List);
+    fn fall_asleep(&mut self, screen: &mut Screen) {
+        // A finger on the glass would be there forever.
+        screen.touch(None);
+        let page = screen.app.global::<Wifi>();
+        if page.get_step() == WifiStep::Code {
+            // The camera goes off with it. It must not be on while the display is dark.
+            page.set_step(WifiStep::List);
+        }
+        touch::pause(true);
+        set_backlight(0);
+        screen.display.sleep();
     }
-    set_backlight(0);
-}
 
-fn wake_up(screen: &mut Screen) {
-    screen.update();
-    set_backlight(screen.app.global::<Backlight>().get_percent() as u32);
+    fn wake_up(&mut self, screen: &mut Screen) {
+        let start = Instant::now();
+        if let Err(e) = screen.display.wake() {
+            // Login and unsent texts are in the flash, and a dark display is of no use.
+            error!("the display does not wake up: {e}");
+            unsafe { esp_restart() };
+        }
+        let panel = start.elapsed();
+        screen.redraw();
+        let drawn = start.elapsed();
+        screen.display.switch_on();
+        info!("panel {panel:?}, drawn {drawn:?}");
+        set_backlight(screen.app.global::<Backlight>().get_percent() as u32);
+        touch::pause(false);
+    }
 }

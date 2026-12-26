@@ -4,11 +4,14 @@
 //! the glass, already turned to the panel's orientation; `show` then makes the
 //! driver scan out that one from the next refresh on. Nothing is copied and no
 //! half-drawn picture is visible.
+//!
+//! While it sleeps, the panel has only its registers, and the chip has neither the
+//! framebuffers nor the connection to it.
 
 use core::ffi::c_void;
 use core::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::*;
 use log::{info, warn};
@@ -27,6 +30,9 @@ const BACKLIGHT: gpio_num_t = gpio_num_t_GPIO_NUM_26;
 const LEDC_TIMER: ledc_timer_t = ledc_timer_t_LEDC_TIMER_1;
 const LEDC_CHANNEL: ledc_channel_t = ledc_channel_t_LEDC_CHANNEL_1;
 
+/// What the panel needs after the command to sleep and the one to wake up.
+const CHANGE: Duration = Duration::from_millis(120);
+
 /// Refreshes of the glass since the start.
 static REFRESHES: AtomicU32 = AtomicU32::new(0);
 
@@ -40,30 +46,31 @@ unsafe extern "C" fn refresh_done(
     false
 }
 
-pub struct Display {
-    panel: esp_lcd_panel_handle_t,
-    buffers: [*mut u16; 2],
-    /// The buffer that is not on the glass.
-    back: usize,
-    /// Value of `REFRESHES` when the buffers were swapped. The old one is read
-    /// until the count goes up.
-    swapped_at: Option<u32>,
-}
-
 fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-impl Display {
-    pub fn new() -> Result<Self, EspError> {
-        backlight_setup()?;
+/// The connection to the panel, with the framebuffers.
+struct Link {
+    supply: esp_ldo_channel_handle_t,
+    bus: esp_lcd_dsi_bus_handle_t,
+    io: PanelIo,
+    panel: esp_lcd_panel_handle_t,
+    buffers: [*mut u16; 2],
+}
+
+impl Link {
+    fn open() -> Result<Self, EspError> {
         unsafe {
             // The DSI PHY is supplied by the chip's own regulator.
-            let mut ldo = core::ptr::null_mut();
+            let mut supply = core::ptr::null_mut();
             let mut config: esp_ldo_channel_config_t = core::mem::zeroed();
             config.chan_id = 3;
             config.voltage_mv = 2500;
-            check(esp_ldo_acquire_channel(&config, &mut ldo), "DSI PHY supply")?;
+            check(
+                esp_ldo_acquire_channel(&config, &mut supply),
+                "DSI PHY supply",
+            )?;
 
             let mut bus = core::ptr::null_mut();
             let mut config: esp_lcd_dsi_bus_config_t = core::mem::zeroed();
@@ -82,7 +89,6 @@ impl Display {
                 esp_lcd_new_panel_io_dbi(bus, &config, &mut io),
                 "DSI commands",
             )?;
-            let io = PanelIo(io);
 
             let mut panel = core::ptr::null_mut();
             let mut config: esp_lcd_dpi_panel_config_t = core::mem::zeroed();
@@ -102,16 +108,6 @@ impl Display {
                 vsync_front_porch: 2,
             };
             check(esp_lcd_new_panel_dpi(bus, &config, &mut panel), "DPI panel")?;
-
-            let mut config: gpio_config_t = core::mem::zeroed();
-            config.pin_bit_mask = 1 << RESET;
-            config.mode = gpio_mode_t_GPIO_MODE_OUTPUT;
-            check(gpio_config(&config), "panel reset pin")?;
-            for (level, ms) in [(1, 5), (0, 10), (1, 120)] {
-                gpio_set_level(RESET, level);
-                sleep_ms(ms);
-            }
-            io.init()?;
 
             let mut buffers = [core::ptr::null_mut::<c_void>(); 2];
             let [first, second] = &mut buffers;
@@ -136,33 +132,131 @@ impl Display {
                 ),
                 "refresh callback",
             )?;
-            check(esp_lcd_panel_init(panel), "start of the video")?;
-            io.send(0x29, &[])?; // display on
-            info!("display ready, {PANEL_W}x{PANEL_H}, two framebuffers");
             Ok(Self {
+                supply,
+                bus,
+                io: PanelIo(io),
                 panel,
                 buffers: buffers.map(|b| b.cast()),
-                back: 1,
-                swapped_at: None,
             })
+        }
+    }
+
+    /// From now on, the first framebuffer is sent to the panel all the time.
+    fn start_video(&self) -> Result<(), EspError> {
+        check(
+            unsafe { esp_lcd_panel_init(self.panel) },
+            "start of the video",
+        )
+    }
+
+    fn close(self) {
+        // Errors are in the log.
+        unsafe {
+            let _ = check(esp_lcd_panel_del(self.panel), "end of the video");
+            let _ = check(esp_lcd_panel_io_del(self.io.0), "end of the DSI commands");
+            let _ = check(esp_lcd_del_dsi_bus(self.bus), "end of the DSI bus");
+            let _ = check(esp_ldo_release_channel(self.supply), "DSI PHY supply");
+        }
+    }
+}
+
+pub struct Display {
+    /// `None` while it sleeps.
+    link: Option<Link>,
+    /// The buffer that is not on the glass.
+    back: usize,
+    /// Value of `REFRESHES` when the buffers were swapped. The old one is read
+    /// until the count goes up.
+    swapped_at: Option<u32>,
+    /// When the panel can switch on.
+    ready_at: Instant,
+}
+
+impl Display {
+    pub fn new() -> Result<Self, EspError> {
+        backlight_setup()?;
+        let link = Link::open()?;
+        unsafe {
+            let mut config: gpio_config_t = core::mem::zeroed();
+            config.pin_bit_mask = 1 << RESET;
+            config.mode = gpio_mode_t_GPIO_MODE_OUTPUT;
+            check(gpio_config(&config), "panel reset pin")?;
+        }
+        link.io.reset()?;
+        link.start_video()?;
+        link.io.send(DISPLAY_ON, &[])?;
+        info!("display ready, {PANEL_W}x{PANEL_H}, two framebuffers");
+        Ok(Self {
+            link: Some(link),
+            back: 1,
+            swapped_at: None,
+            ready_at: Instant::now(),
+        })
+    }
+
+    /// Switch the panel off. The backlight has to be off already, and nothing may be drawn
+    /// before [`Self::wake`].
+    pub fn sleep(&mut self) {
+        let Some(link) = self.link.take() else { return };
+        // An error is in the log, and all of it is set up again later.
+        let _ = link
+            .io
+            .send(DISPLAY_OFF, &[])
+            .and_then(|_| link.io.send(SLEEP_IN, &[]));
+        // It still needs the video for that.
+        std::thread::sleep(CHANGE);
+        link.close();
+    }
+
+    /// Get the panel ready. Both framebuffers are black. The first picture has to be
+    /// followed by [`Self::switch_on`].
+    pub fn wake(&mut self) -> Result<(), EspError> {
+        let link = Link::open()?;
+        if link.io.is_set_up()? {
+            link.io.send(SLEEP_OUT, &[])?;
+            self.ready_at = Instant::now() + CHANGE;
+        } else {
+            warn!("the panel has forgotten everything");
+            link.io.reset()?;
+        }
+        link.start_video()?;
+        (self.link, self.back, self.swapped_at) = (Some(link), 1, None);
+        Ok(())
+    }
+
+    /// Wait until the picture is on the glass.
+    pub fn switch_on(&mut self) {
+        std::thread::sleep(self.ready_at.saturating_duration_since(Instant::now()));
+        if let Some(link) = &self.link {
+            let _ = link.io.send(DISPLAY_ON, &[]);
+        }
+        self.await_refresh();
+    }
+
+    fn await_refresh(&mut self) {
+        let Some(at) = self.swapped_at.take() else {
+            return;
+        };
+        let mut waited = 0;
+        while REFRESHES.load(Ordering::Relaxed) == at {
+            sleep_ms(1);
+            waited += 1;
+            if waited == 100 {
+                warn!("the display does not refresh");
+                break;
+            }
         }
     }
 
     /// The buffer to draw the next picture into, once the glass is done with it.
     pub fn back_buffer(&mut self) -> &mut [u16] {
-        if let Some(at) = self.swapped_at.take() {
-            let mut waited = 0;
-            while REFRESHES.load(Ordering::Relaxed) == at {
-                sleep_ms(1);
-                waited += 1;
-                if waited == 100 {
-                    warn!("the display does not refresh");
-                    break;
-                }
-            }
-        }
+        self.await_refresh();
+        let Some(link) = &self.link else {
+            return &mut [];
+        };
         // SAFETY: the driver allocated a whole picture, and it is not on the glass.
-        unsafe { core::slice::from_raw_parts_mut(self.buffers[self.back], PANEL_W * PANEL_H) }
+        unsafe { core::slice::from_raw_parts_mut(link.buffers[self.back], PANEL_W * PANEL_H) }
     }
 
     /// Let the PPA draw videos into the back buffer, the preview on top. `changed` are the
@@ -197,14 +291,15 @@ impl Display {
     /// Put the back buffer on the glass. Only its panel lines `lines` were
     /// changed and have to be written back from the cache.
     pub fn show(&mut self, lines: Range<usize>) {
+        let Some(link) = &self.link else { return };
         let rc = unsafe {
             esp_lcd_panel_draw_bitmap(
-                self.panel,
+                link.panel,
                 0,
                 lines.start as i32,
                 PANEL_W as i32,
                 lines.end as i32,
-                self.buffers[self.back].cast(),
+                link.buffers[self.back].cast(),
             )
         };
         let _ = check(rc, "swap of the framebuffers");
@@ -212,10 +307,12 @@ impl Display {
         self.back ^= 1;
     }
 
-    /// The picture on the glass.
+    /// The picture on the glass; `None` while it is dark.
     #[cfg(feature = "remote")]
-    pub fn front_buffer(&self) -> &[u16] {
-        unsafe { core::slice::from_raw_parts(self.buffers[self.back ^ 1], PANEL_W * PANEL_H) }
+    pub fn front_buffer(&self) -> Option<&[u16]> {
+        let link = self.link.as_ref()?;
+        // SAFETY: as in `back_buffer`; nobody writes to it now.
+        Some(unsafe { core::slice::from_raw_parts(link.buffers[self.back ^ 1], PANEL_W * PANEL_H) })
     }
 }
 
@@ -249,6 +346,16 @@ fn backlight_setup() -> Result<(), EspError> {
     }
 }
 
+const SLEEP_IN: u8 = 0x10;
+const SLEEP_OUT: u8 = 0x11;
+const DISPLAY_OFF: u8 = 0x28;
+const DISPLAY_ON: u8 = 0x29;
+/// Command page 0 has the standard commands.
+const PAGE: u8 = 0xFF;
+/// A register of page 1 and the value it has from `ILI9881C_INIT`, which is not that after
+/// a reset.
+const KNOWN: (u8, u8) = (0x53, 0x71);
+
 struct PanelIo(esp_lcd_panel_io_handle_t);
 
 impl PanelIo {
@@ -264,22 +371,43 @@ impl PanelIo {
         )
     }
 
+    /// Only before the start of the video.
+    fn read(&self, register: u8) -> Result<u8, EspError> {
+        let mut value = 0_u8;
+        let to = (&raw mut value).cast();
+        check(
+            unsafe { esp_lcd_panel_io_rx_param(self.0, register.into(), to, 1) },
+            "panel register",
+        )?;
+        Ok(value)
+    }
+
+    /// Whether the panel has kept its registers.
+    fn is_set_up(&self) -> Result<bool, EspError> {
+        self.send(PAGE, &[0x98, 0x81, 0x01])?;
+        let (register, value) = KNOWN;
+        let found = self.read(register)?;
+        self.send(PAGE, &[0x98, 0x81, 0x00])?;
+        Ok(found == value)
+    }
+
+    fn reset(&self) -> Result<(), EspError> {
+        for (level, ms) in [(1, 5), (0, 10), (1, 120)] {
+            unsafe { gpio_set_level(RESET, level) };
+            sleep_ms(ms);
+        }
+        self.init()
+    }
+
     /// The order of the vendor's driver.
     fn init(&self) -> Result<(), EspError> {
-        self.send(0xFF, &[0x98, 0x81, 0x01])?; // command page 1
-        let mut id = [0_u8; 3];
-        for (register, byte) in (0..).zip(&mut id) {
-            let to = byte as *mut u8 as *mut c_void;
-            check(
-                unsafe { esp_lcd_panel_io_rx_param(self.0, register, to, 1) },
-                "panel ID",
-            )?;
-        }
+        self.send(PAGE, &[0x98, 0x81, 0x01])?;
+        let id = [self.read(0)?, self.read(1)?, self.read(2)?];
         info!("panel ID {id:02X?}"); // 98 81 5C
         self.send(0xB7, &[0x03])?; // two data lanes
-        self.send(0xFF, &[0x98, 0x81, 0x00])?; // command page 0
-        self.send(0x11, &[])?; // leave sleep
-        sleep_ms(120);
+        self.send(PAGE, &[0x98, 0x81, 0x00])?;
+        self.send(SLEEP_OUT, &[])?;
+        std::thread::sleep(CHANGE);
         self.send(0x36, &[0x00])?; // RGB order
         self.send(0x3A, &[0x55])?; // RGB565
         for &(command, data, delay_ms) in ILI9881C_INIT {

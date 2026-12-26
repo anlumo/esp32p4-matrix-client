@@ -98,13 +98,12 @@ fn main() {
     let matrix = matrix::start(device_name(), events.clone()).expect("open the storage");
     let wifi = wifi::start(settings, device_name(), events.clone());
     let setup = Setup::new(&screen.app, &wifi, matrix, events);
-    run(screen, &setup, &inbox)
+    run(screen, &setup, Sleeper::default(), &inbox)
 }
 
-fn run(mut screen: Screen, setup: &Setup, inbox: &Receiver<Event>) -> ! {
+fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver<Event>) -> ! {
     log_memory();
     let mut memory_logged = Instant::now();
-    let mut sleeper = Sleeper::default();
     let mut pause = Duration::ZERO;
     // The main loop feeds the watchdog; a stuck one restarts the board.
     unsafe { esp_task_wdt_add(core::ptr::null_mut()) };
@@ -153,7 +152,10 @@ fn handle(event: Event, screen: &mut Screen, setup: &Setup) {
         Event::Code(text) => setup.codes.read(&screen.app, &text),
         #[cfg(feature = "remote")]
         Event::Shot(to) => {
+            use board::display::{PANEL_H, PANEL_W};
             let pixels = screen.display.front_buffer();
+            let dark = vec![0; PANEL_W * PANEL_H];
+            let pixels = pixels.unwrap_or(&dark);
             let _ = to.send(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
         }
     }

@@ -212,6 +212,13 @@ impl Screen {
         done
     }
 
+    /// Draw everything into new framebuffers, after a sleep.
+    pub fn redraw(&mut self) {
+        self.uncovered = true;
+        self.window.request_redraw();
+        self.update();
+    }
+
     /// Instead of [`Self::update`] while the display is dark: only the timers run on.
     pub fn rest(&self) -> Duration {
         update_timers_and_animations();
