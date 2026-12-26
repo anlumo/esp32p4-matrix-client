@@ -31,6 +31,7 @@ use p4m_sound::tones::Tone;
 use ruma::{OwnedRoomId, RoomId};
 
 use crate::matrix::{Host, Update, error_text};
+pub use pace::Late;
 pub use sound::{Hearing, Speaking};
 use sound::{Input, Pipe};
 use video::Videos;

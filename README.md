@@ -173,8 +173,8 @@ Tasks during a call (`src/tasks.rs`, `src/board/player.rs`, `src/board/video.rs`
 | 5 to 6 | VP8 decoder | camera |
 | 1 | drawing | Matrix, websocket |
 
-When sound or the picture of the others comes too late, our own video goes down from 15 to 10 and 5
-pictures per second.
+When the picture of the others comes too late because core 0 has no time left, our own video goes down
+from 15 to 10 pictures per second. Only gaps in the sound bring it down to 5.
 
 **Keys.** The login, the keys of the device and the messages, and the key of the backup are in `store`,
 a log in raw flash (`crates/core/src/kv.rs`). After a power cut a change is there completely or not at
@@ -247,7 +247,7 @@ operates it, `tools/console.py` records its console.
 |---|---|
 | WiFi only on 2.4 GHz; no Bluetooth headsets, because the ESP32-C6 only has Bluetooth LE, and its firmware no audio | not tried |
 | One video of somebody else at a time, of whoever speaks: 320x180, shown as 960x540 | display, up to three people |
-| Our video: 352x640, at most 15 pictures per second, about 10 on average in long calls | display, 2 x 10 minutes, test picture |
+| Our video: 352x640, at most 15 pictures per second, 14 on average in a long call | display, 10 minutes, test picture |
 | Our video can stand still for up to 2 s when somebody joins or asks for a key frame: with little bandwidth it takes that long to send | display, test picture |
 | The first seconds of a call can have gaps in the sound | display |
 | Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
