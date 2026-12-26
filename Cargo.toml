@@ -89,5 +89,7 @@ extra_components = [
     { remote_component = { name = "espressif/esp_wifi_remote", version = "1.3.1" } },
     # Runs the H.264 encoder in the chip.
     { remote_component = { name = "espressif/esp_h264", version = "1.5.2" } },
+    # A changed file of it, only for exactly this version.
+    { component_dirs = ["vendor/esp-h264-endless"] },
     { bindings_header = "bindings.h" },
 ]
