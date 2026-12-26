@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { Button, ButtonKind, IconButton, Icon, Icons, Field, Busy } from "widgets.slint";
 import { Keyboard, KeyboardInput } from "keyboard.slint";
 
-export enum WifiStep { scan, list, password, connecting, success, failure }
+export enum WifiStep { scan, list, password, code, connecting, success, failure }
 
 export struct Network {
     ssid: string,
@@ -23,10 +23,22 @@ export global Wifi {
     in property <string> setup-ap;
     // There is something to go back to.
     in property <bool> can-close;
+    // What is wrong with the QR code or the camera.
+    in property <string> code-hint;
 
     callback rescan();
+    // Go to the step `code` and switch the camera on.
+    callback scan-code();
     callback join(ssid: string, password: string);
     callback close();
+}
+
+// Where the firmware draws the camera's picture. The same numbers are in src/codes.rs.
+global CodePlace {
+    out property <length> x: 140px;
+    out property <length> y: 116px;
+    out property <length> width: 315px;
+    out property <length> height: 560px;
 }
 
 component Bars inherits Rectangle {
@@ -117,13 +129,21 @@ export component WifiView inherits Rectangle {
             title: Wifi.step == WifiStep.scan ? "WLAN einrichten"
                 : Wifi.step == WifiStep.list ? "Netzwerk wählen"
                 : Wifi.step == WifiStep.password ? "Passwort für " + Wifi.ssid
+                : Wifi.step == WifiStep.code ? "QR-Code scannen"
                 : Wifi.step == WifiStep.connecting ? "Verbinden…"
                 : Wifi.step == WifiStep.success ? "Verbunden"
                 : "Verbindung fehlgeschlagen";
-            closable: Wifi.can-close || Wifi.step == WifiStep.password;
+            closable: Wifi.can-close || Wifi.step == WifiStep.password || Wifi.step == WifiStep.code;
             close => {
-                if (Wifi.step == WifiStep.password) { Wifi.step = WifiStep.list; }
+                if (Wifi.step == WifiStep.password || Wifi.step == WifiStep.code) { Wifi.step = WifiStep.list; }
                 else { Wifi.close(); }
+            }
+            if Wifi.step == WifiStep.list: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "QR-Code";
+                    clicked => { Wifi.scan-code(); }
+                }
             }
             if Wifi.step == WifiStep.list: VerticalLayout {
                 alignment: center;
@@ -217,6 +237,42 @@ export component WifiView inherits Rectangle {
                 color: Theme.muted;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+        }
+
+        if Wifi.step == WifiStep.code: Rectangle {
+            vertical-stretch: 1;
+            Rectangle {
+                x: CodePlace.x;
+                y: CodePlace.y - 84px;
+                width: CodePlace.width;
+                height: CodePlace.height;
+                background: Theme.panel;
+            }
+            VerticalLayout {
+                x: CodePlace.x + CodePlace.width + 80px;
+                width: parent.width - self.x - Theme.margin;
+                height: parent.height;
+                alignment: center;
+                spacing: 28px;
+                Text {
+                    text: "Halte den QR-Code vor die Kamera";
+                    font-size: Theme.large;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Dein Handy zeigt ihn in den WLAN-Einstellungen, wenn du das Netzwerk teilst. Das Display verbindet sich dann von selbst.";
+                    font-size: Theme.body;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: Wifi.code-hint;
+                    font-size: Theme.body;
+                    color: Theme.warning;
+                    wrap: word-wrap;
+                }
             }
         }
 

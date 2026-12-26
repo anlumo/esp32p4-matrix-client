@@ -9,6 +9,14 @@ pub const FAILED_AFTER: u32 = 3;
 /// (`WIFI_REASON_TIMEOUT`).
 pub const REASON_TIMEOUT: u16 = 39;
 
+/// One that a search has found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    pub ssid: String,
+    pub rssi: i32,
+    pub secure: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailReason {
     /// The access point rejected the password.

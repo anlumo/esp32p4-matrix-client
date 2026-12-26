@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use esp_idf_svc::sys::*;
-use log::info;
+use log::{info, warn};
 
 use super::check;
 use super::memory::DmaBuffer;
@@ -22,7 +22,7 @@ pub use super::ov5647::{FPS, LEAST_FPS, Mode};
 /// One is being filled, one is in use, one waits, and the screen has up to two.
 const BUFFERS: usize = 5;
 /// Large pictures take much memory. When all are in use, the next picture is lost.
-const LARGE_BUFFERS: usize = 4;
+const LARGE_BUFFERS: usize = 3;
 
 /// FreeRTOS queue, because the interrupt uses it too.
 struct Queue<T: Copy>(QueueHandle_t, core::marker::PhantomData<T>);
@@ -184,6 +184,13 @@ impl Camera {
     /// The supply of the receiver is the one of the display, see [`super::display`].
     fn open_receiver(&mut self) -> Result<(), EspError> {
         let mode = self.pool.mode;
+        // The driver wants one more buffer. If it gets none, it does not give the hardware
+        // back, and there would be no camera until the next restart.
+        let largest = unsafe { heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) };
+        if largest < mode.bytes() + 4096 {
+            warn!("camera: only {} KB in one piece", largest / 1024);
+            return Err(EspError::from_infallible::<ESP_ERR_NO_MEM>());
+        }
         unsafe {
             let mut config: esp_cam_ctlr_csi_config_t = core::mem::zeroed();
             config.clk_src = soc_periph_mipi_csi_phy_clk_src_t_MIPI_CSI_PHY_CLK_SRC_DEFAULT;

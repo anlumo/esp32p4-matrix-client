@@ -24,7 +24,7 @@ mod sound;
 mod video;
 
 use p4m_core::channel::{RecvTimeoutError, Sender, channel};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{TrySendError, sync_channel};
@@ -35,6 +35,7 @@ use esp_idf_svc::sys::EspError;
 use log::{info, warn};
 
 use p4m_app::matrix::Matrix;
+use p4m_core::wifi_code::Reader;
 
 use crate::Event;
 use crate::board::camera::{Camera, FPS, Frame, Mode};
@@ -43,6 +44,7 @@ use crate::board::load::Load;
 use crate::board::memory::DmaBuffer;
 use crate::board::ppa::{self, Ppa};
 use crate::board::video::{Control, Encoding, Preview, Video};
+use crate::codes::READER;
 
 pub fn start_console(events: Sender<Event>) {
     std::thread::Builder::new()
@@ -118,12 +120,41 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>, matrix: &Matrix) -> st
             sound::command(what, &mut stream)?;
         } else if let Some(what) = line.strip_prefix("video ") {
             video::command(what, &mut from, stream, events)?;
+        } else if let Some(size) = line.strip_prefix("code ") {
+            code(size, &mut from, stream)?;
         } else if let Some(what) = line.strip_prefix("call ") {
             calls::command(what, matrix, &mut stream)?;
         } else {
             command(line, events);
         }
     }
+}
+
+/// `code WIDTH HEIGHT`, then the brightness of each pixel: reads the QR codes in a picture
+/// like one of the camera.
+fn code(size: &str, from: &mut impl Read, mut to: &TcpStream) -> std::io::Result<()> {
+    let numbers: Vec<usize> = size.split(' ').filter_map(|n| n.parse().ok()).collect();
+    let &[width, height] = numbers.as_slice() else {
+        return Err(std::io::Error::other("which size?"));
+    };
+    if width * height > 1 << 20 {
+        return Err(std::io::Error::other("too large"));
+    }
+    let mut pixels = vec![0; width * height];
+    from.read_exact(&mut pixels)?;
+    let reader = READER.spawn(move || {
+        let mut reader = Reader::new(width, height);
+        let start = Instant::now();
+        let texts = reader.read(&pixels);
+        let (time, stack) = (start.elapsed(), crate::tasks::unused_stack());
+        format!(
+            "{texts:?} after {time:?}, {} KB of stack unused",
+            stack / 1024
+        )
+    });
+    let text = reader?.join().unwrap_or_else(|_| "it failed".into());
+    writeln!(to, "text {}", text.len())?;
+    to.write_all(text.as_bytes())
 }
 
 /// Tests that show videos without a call.

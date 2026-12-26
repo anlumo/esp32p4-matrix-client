@@ -32,6 +32,11 @@ fn main() {
     wifi.set_setup_ap("matrix-9CDE-setup".into());
     wifi.set_step(WifiStep::List);
     camera.shoot("wifi-2-list");
+    wifi.set_step(WifiStep::Code);
+    wifi.set_code_hint("In diesem Code steht kein WLAN.".into());
+    camera.shoot("wifi-2-code");
+    wifi.set_step(WifiStep::List);
+    camera.shoot("wifi-2-list");
     camera.tap(300.0, 84.0 + 40.0);
     camera.shoot("wifi-3-password");
     // Keys: "h", shift, "a"; the positions are those of the picture.
