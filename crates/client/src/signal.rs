@@ -159,7 +159,7 @@ impl Client {
         kind: &str,
         content: &Value,
     ) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
-        let _sending = self.sending.lock().unwrap();
+        let _sending = self.sending.lock();
         let mut users: Vec<OwnedUserId> = devices.iter().map(|(user, _)| user.clone()).collect();
         users.dedup();
         self.open_sessions(&users)?;

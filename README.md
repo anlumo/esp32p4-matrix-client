@@ -249,7 +249,6 @@ operates it, `tools/console.py` records its console.
 | One video of somebody else at a time, of whoever speaks: 320x180, shown as 960x540 | display, up to three people |
 | Our video: 352x640, at most 15 pictures per second, 14 on average in a long call | display, 10 minutes, test picture |
 | Our video can stand still for up to 2 s when somebody joins or asks for a key frame: with little bandwidth it takes that long to send | display, test picture |
-| The first seconds of a call can have gaps in the sound | display |
 | Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
