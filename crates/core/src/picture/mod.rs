@@ -80,9 +80,14 @@ pub fn fit((width, height): (u32, u32), max: (u32, u32)) -> (u32, u32) {
 }
 
 /// For large parts: without enough memory the picture is missing, not the whole program.
-fn buffer<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+pub fn reserve<T>(len: usize) -> Result<Vec<T>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
+    Ok(buffer)
+}
+
+fn buffer<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+    let mut buffer = reserve(len)?;
     buffer.resize(len, T::default());
     Ok(buffer)
 }
@@ -106,14 +111,14 @@ fn decode_jpeg(data: &[u8], max: (u32, u32), unit: Option<&dyn JpegUnit>) -> Res
     let (full_width, full_height) = jpeg.padded_size();
     let fits = jpeg.is_simple() && 3 * full_width * full_height <= MAX_BUFFER;
     if let Some(unit) = unit.filter(|_| fits) {
-        let mut shrink = Shrink::new((jpeg.width, jpeg.height), (width, height));
+        let mut shrink = Shrink::new((jpeg.width, jpeg.height), (width, height))?;
         let mut take = |rgb: &[u8]| {
             for line in rgb.chunks_exact(3 * full_width).take(jpeg.height) {
                 shrink.line(&line[..3 * jpeg.width]);
             }
         };
         if unit.decode(data, full_width, full_height, &mut take) {
-            return shrink.finish().map(|p| turn(p, orientation));
+            return shrink.finish().and_then(|p| turn(p, orientation));
         }
     }
 
@@ -126,7 +131,7 @@ fn decode_jpeg(data: &[u8], max: (u32, u32), unit: Option<&dyn JpegUnit>) -> Res
         scaled_size(jpeg.width, scale),
         scaled_size(jpeg.height, scale),
     );
-    let mut shrink = Shrink::new(size, (width, height));
+    let mut shrink = Shrink::new(size, (width, height))?;
     jpeg.decode(scale, &mut |line| {
         if start.elapsed() > MAX_TIME {
             return Err(Error::TooLarge);
@@ -136,7 +141,7 @@ fn decode_jpeg(data: &[u8], max: (u32, u32), unit: Option<&dyn JpegUnit>) -> Res
         }
         Ok(())
     })?;
-    shrink.finish().map(|p| turn(p, orientation))
+    shrink.finish().and_then(|p| turn(p, orientation))
 }
 
 fn decode_png(data: &[u8], max: (u32, u32)) -> Result<Pixels> {
@@ -155,7 +160,7 @@ fn decode_png(data: &[u8], max: (u32, u32)) -> Result<Pixels> {
     let size = (width as usize, height as usize);
     check_size(size.0, size.1)?;
     let channels = reader.output_color_type().0.samples();
-    let mut shrink = Shrink::new(size, fit((width, height), max));
+    let mut shrink = Shrink::new(size, fit((width, height), max))?;
     let mut rgb = vec![0; 3 * size.0];
     let mut take = |line: &[u8]| {
         on_white(line, channels, &mut rgb);
@@ -197,7 +202,7 @@ fn decode_webp(data: &[u8], max: (u32, u32)) -> Result<Pixels> {
     let mut all = buffer(size.0 * size.1 * channels)?;
     // The first picture of a moving one.
     decoder.read_image(&mut all).map_err(failed)?;
-    let mut shrink = Shrink::new(size, fit((width, height), max));
+    let mut shrink = Shrink::new(size, fit((width, height), max))?;
     let mut rgb = vec![0; 3 * size.0];
     for line in all.chunks_exact(channels * size.0) {
         on_white(line, channels, &mut rgb);
@@ -223,6 +228,26 @@ fn on_white(line: &[u8], channels: usize, rgb: &mut [u8]) {
     }
 }
 
+/// Long work sleeps for a moment once per second. FreeRTOS has a task of the least
+/// importance on each core and complains when it never runs, which also makes gaps in the
+/// sound of a call.
+pub struct Breath(Instant);
+
+impl Default for Breath {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Breath {
+    pub fn take(&mut self) {
+        if self.0.elapsed() > Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+            self.0 = Instant::now();
+        }
+    }
+}
+
 /// Makes a picture smaller, line by line. Each new pixel is the average of the area it
 /// covers.
 struct Shrink {
@@ -236,22 +261,25 @@ struct Shrink {
     /// `from.1`.
     missing: usize,
     out: Vec<u16>,
+    breath: Breath,
 }
 
 impl Shrink {
-    fn new(from: (usize, usize), to: (u32, u32)) -> Self {
+    fn new(from: (usize, usize), to: (u32, u32)) -> Result<Self> {
         let to = (to.0 as usize, to.1 as usize);
-        Self {
+        Ok(Self {
             from,
             to,
             narrow: vec![0; 3 * to.0],
             sum: vec![0; 3 * to.0],
             missing: from.1,
-            out: Vec::with_capacity(to.0 * to.1),
-        }
+            out: reserve(to.0 * to.1)?,
+            breath: Breath::default(),
+        })
     }
 
     fn line(&mut self, rgb: &[u8]) {
+        self.breath.take();
         let (from, to) = (self.from.0, self.to.0);
         if from == to {
             for (to, from) in self.narrow.iter_mut().zip(rgb) {
@@ -326,13 +354,13 @@ impl Shrink {
 }
 
 /// Turn a picture upright. The number is that of the EXIF data.
-fn turn(pixels: Pixels, orientation: u8) -> Pixels {
+fn turn(pixels: Pixels, orientation: u8) -> Result<Pixels> {
     if orientation == 1 {
-        return pixels;
+        return Ok(pixels);
     }
     let (w, h) = (pixels.width as usize, pixels.height as usize);
     let (width, height) = if orientation > 4 { (h, w) } else { (w, h) };
-    let mut rgb565 = Vec::with_capacity(w * h);
+    let mut rgb565 = reserve(w * h)?;
     for y in 0..height {
         for x in 0..width {
             let (from_x, from_y) = match orientation {
@@ -348,11 +376,11 @@ fn turn(pixels: Pixels, orientation: u8) -> Pixels {
             rgb565.push(pixels.rgb565[from_y * w + from_x]);
         }
     }
-    Pixels {
+    Ok(Pixels {
         width: width as u32,
         height: height as u32,
         rgb565,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -372,7 +400,7 @@ mod tests {
     #[test]
     fn averages_cover_the_whole_picture() {
         // 3 pixels to 2: each new one has one and a half.
-        let mut shrink = Shrink::new((3, 3), (2, 2));
+        let mut shrink = Shrink::new((3, 3), (2, 2)).unwrap();
         for _ in 0..3 {
             shrink.line(&[0, 0, 0, 255, 255, 255, 0, 0, 0]);
         }
@@ -403,7 +431,7 @@ mod tests {
             (8, "cfbead"),
         ];
         for (orientation, letters) in expected {
-            let turned = turn(pixels(), orientation);
+            let turned = turn(pixels(), orientation).unwrap();
             let found: Vec<u8> = turned.rgb565.iter().map(|p| *p as u8).collect();
             assert_eq!(String::from_utf8(found).unwrap(), letters, "{orientation}");
             assert_eq!(turned.width, if orientation > 4 { 2 } else { 3 });

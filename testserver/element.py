@@ -3,6 +3,7 @@
 
 Needs `pip install playwright` and Chromium. See the scripts test_*.py for the use.
 """
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -11,7 +12,8 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 SHOTS = HERE.parent / "target/shots"
-URL = "http://localhost:18081"
+# Another one for a second test server on this computer.
+URL = os.environ.get("ELEMENT_URL", "http://localhost:18081")
 
 
 def new_account(name):

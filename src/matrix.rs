@@ -1,16 +1,17 @@
 //! What the Matrix client needs from the board: network, flash and tasks.
 
+use p4m_core::channel::Sender;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys::*;
 use log::{error, info};
-use p4m_app::calls::{Hearing, Speaking};
+use p4m_app::calls::{Camera, Hearing, Picture, Player, Speaking};
 use p4m_app::matrix::{Host, Matrix, Update};
 use p4m_client::api::Http;
 use p4m_core::kv::{Flash, Kv, StoreError};
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::run::Net;
 
 use crate::Event;
@@ -18,6 +19,7 @@ use crate::calls;
 use crate::http::EspHttp;
 use crate::net::EspNet;
 use crate::tasks::{NORMAL, Task, unused_stack};
+use crate::videos;
 
 /// Encryption and JSON need deep stacks. They are in the PSRAM. Reading the stored
 /// Olm sessions for a room key that arrived takes a little more than 128 KB.
@@ -34,12 +36,14 @@ impl Host for Board {
     }
 
     fn spawn(&self, name: &'static str, work: Box<dyn FnOnce() + Send>) {
-        // As important as drawing, and on the other core.
+        // As important as drawing, and on the other core. During a call that one has less
+        // time, and pictures take long.
+        let core = (name != "pictures").then_some(Core::Core1);
         let task = Task {
             name,
             stack: STACK,
             priority: NORMAL,
-            core: Core::Core1,
+            core,
         };
         let started = task.spawn(move || {
             work();
@@ -64,6 +68,22 @@ impl Host for Board {
 
     fn ring(&self, on: bool) {
         calls::ring(on);
+    }
+
+    fn camera(&self, send: Box<dyn FnMut(Picture) + Send>) -> Result<Box<dyn Camera>, String> {
+        videos::camera(self.events.clone(), send)
+    }
+
+    fn is_late(&self) -> bool {
+        videos::is_late()
+    }
+
+    fn plays(&self, codec: Codec) -> bool {
+        codec == Codec::Vp8
+    }
+
+    fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>> {
+        videos::player(self.events.clone(), want_key_frame)
     }
 }
 

@@ -70,6 +70,10 @@ pub struct Screen {
     shared_since: Instant,
     shared_is_new: bool,
     ppa: Option<Ppa>,
+    /// There is a new picture of one of them.
+    moved: bool,
+    /// What Slint changed last is only in one of the two buffers.
+    behind: bool,
     /// One of them is gone. Slint does not know what was below it.
     uncovered: bool,
     stats: Stats,
@@ -107,6 +111,8 @@ impl Screen {
             shared_since: Instant::now(),
             shared_is_new: false,
             ppa: None,
+            moved: false,
+            behind: true,
             uncovered: false,
             stats: Stats {
                 since: Instant::now(),
@@ -154,19 +160,18 @@ impl Screen {
     }
 
     /// The next picture of the camera, or none any more.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub fn set_preview(&mut self, picture: Option<Picture>) {
         self.need_ppa(picture.is_some());
         self.uncovered |= picture.is_none() && self.preview.is_some();
         let along = self.shared.is_some() && self.shared_since.elapsed() < VIDEO_MOVES;
-        if picture.is_none() || !along {
+        self.moved |= !along;
+        if picture.is_none() {
             self.window.request_redraw();
         }
         self.preview = picture;
     }
 
     /// The next picture of somebody else, or none any more.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     pub fn set_shared(&mut self, picture: Option<Arc<Shared>>) {
         let area = |picture: &Option<Arc<Shared>>| picture.as_ref().map(|p| p.covers);
         self.uncovered |= self.shared.is_some() && area(&self.shared) != area(&picture);
@@ -174,7 +179,19 @@ impl Screen {
         self.shared_is_new = picture.is_some();
         self.shared = picture;
         self.shared_since = Instant::now();
-        self.window.request_redraw();
+        self.moved = true;
+        if self.uncovered {
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn hide_videos(&mut self) {
+        if self.preview.is_some() {
+            self.set_preview(None);
+        }
+        if self.shared.is_some() {
+            self.set_shared(None);
+        }
     }
 
     fn need_ppa(&mut self, needed: bool) {
@@ -203,13 +220,62 @@ impl Screen {
             vTaskPrioritySet(core::ptr::null_mut(), u32::from(player::PRIORITY) + 1);
             before
         });
+        // Slint looks at everything on the screen before it knows that nothing has changed.
+        // That takes longer than to draw a video, so it is only asked if it wants to.
+        let mut drawing = Duration::ZERO;
+        let mut drawn = self.render(&mut drawing);
+        let moved = core::mem::take(&mut self.moved);
+        if drawn {
+            self.behind = true;
+        } else if moved && self.behind {
+            self.window.request_redraw();
+            drawn = self.render(&mut drawing);
+            self.behind = false;
+        } else if moved {
+            drawn = self.show_videos(&mut drawing);
+        }
+        if let Some(before) = priority {
+            unsafe { vTaskPrioritySet(core::ptr::null_mut(), before) };
+        }
+        if drawn {
+            self.count(drawing);
+            if core::mem::take(&mut self.shared_is_new) {
+                VIDEO_PICTURES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if self.window.has_active_animations() {
+            return Duration::from_millis(1);
+        }
+        let next = duration_until_next_timer_update().unwrap_or(Duration::from_secs(1));
+        if self.resting.get().is_some() {
+            next.min(Duration::from_millis(100))
+        } else {
+            next
+        }
+    }
+
+    /// Only the videos: all below them is the same in both buffers.
+    fn show_videos(&mut self, drawing: &mut Duration) -> bool {
+        let (shared, preview) = (self.shared.as_deref(), self.preview.as_ref());
+        let Some(ppa) = &self.ppa else { return false };
+        if shared.is_none() && preview.is_none() {
+            return false;
+        }
+        let start = Instant::now();
+        self.display.paint(ppa, shared, preview, &(0..0));
+        *drawing = start.elapsed();
+        self.display.show(0..1);
+        true
+    }
+
+    /// What Slint wants to change, and the videos on top. Returns whether it was anything.
+    fn render(&mut self, drawing: &mut Duration) -> bool {
         let display = &mut self.display;
         let (shared, preview) = (self.shared.as_deref(), self.preview.as_ref());
         let videos = shared.is_some() || preview.is_some();
         let ppa = self.ppa.as_ref().filter(|_| videos);
         let uncovered = core::mem::take(&mut self.uncovered);
-        let mut drawing = Duration::ZERO;
-        let drawn = self.window.clone().draw_if_needed(|renderer| {
+        self.window.clone().draw_if_needed(|renderer| {
             // Has to match `to_picture` in board/touch.rs (tested with
             // `cargo test -p p4m-sim`).
             renderer.set_rendering_rotation(RenderingRotation::Rotate270);
@@ -236,29 +302,11 @@ impl Screen {
                 // Nothing for the cache, but the buffers have to be swapped.
                 lines = 0..1;
             }
-            drawing = start.elapsed();
+            *drawing = start.elapsed();
             if !lines.is_empty() {
                 display.show(lines);
             }
-        });
-        if let Some(before) = priority {
-            unsafe { vTaskPrioritySet(core::ptr::null_mut(), before) };
-        }
-        if drawn {
-            self.count(drawing);
-            if core::mem::take(&mut self.shared_is_new) {
-                VIDEO_PICTURES.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        if self.window.has_active_animations() {
-            return Duration::from_millis(1);
-        }
-        let next = duration_until_next_timer_update().unwrap_or(Duration::from_secs(1));
-        if self.resting.get().is_some() {
-            next.min(Duration::from_millis(100))
-        } else {
-            next
-        }
+        })
     }
 
     fn count(&mut self, drawing: Duration) {

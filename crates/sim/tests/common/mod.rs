@@ -1,9 +1,11 @@
 //! What the tests of the whole app share.
 #![allow(dead_code)]
 
+pub mod calls;
+
+use p4m_core::channel::{channel, Receiver};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

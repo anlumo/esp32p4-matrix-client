@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use p4m_core::quiet::{Allowed, Cause, allowed};
 use p4m_ui::slint::{ComponentHandle, Timer, TimerMode, Weak};
-use p4m_ui::{App, Call, CallStep, DoNotDisturb, Volume};
+use p4m_ui::{App, Call, CallCamera, CallStep, DoNotDisturb, Volume};
 
-use crate::calls::{Ending, Phase, View};
+use crate::calls::{CameraState, Ending, Phase, View};
 use crate::matrix::Matrix;
 use crate::ui::{disc, initials, room_name};
 
@@ -55,7 +55,11 @@ impl CallUi {
         });
         let page = app.global::<Call>();
         let to = ui.matrix.clone();
-        page.on_accept(move || to.accept_call());
+        page.on_accept(move |camera| to.accept_call(camera));
+        let to = ui.matrix.clone();
+        page.on_switch_camera(move |on| to.camera(on));
+        let to = ui.matrix.clone();
+        page.on_cover_screen(move |covers| to.cover_screen(covers));
         let to = ui.matrix.clone();
         page.on_decline(move || to.decline_call());
         let to = ui.matrix.clone();
@@ -133,7 +137,7 @@ impl CallUi {
             return;
         }
         if before.as_ref().is_none_or(|b| b.room != view.room || over) {
-            page.set_small(false);
+            page.invoke_shrink(false);
         }
         self.closing.stop();
         page.set_volume(app.global::<Volume>().get_speaker());
@@ -159,13 +163,23 @@ impl CallUi {
     }
 
     fn show(&self, page: &Call, view: &View) {
-        page.set_name(room_name(Some(view.name.clone())).into());
-        page.set_initials(initials(&view.name).into());
-        page.set_disc(disc(view.room.as_str()));
-        page.set_muted(view.muted);
-        page.set_state(state_text(view).into());
         // In a chat of two it is the name of the chat.
         let several = view.others.len() > 1 || view.others.iter().any(|name| *name != view.name);
+        // With videos in a group it is whoever is shown.
+        let name = view.shown.as_ref().filter(|_| several).map(|s| &s.name);
+        let name = name.unwrap_or(&view.name);
+        page.set_name(room_name(Some(name.clone())).into());
+        page.set_initials(initials(name).into());
+        page.set_disc(disc(view.room.as_str()));
+        page.set_muted(view.muted);
+        page.set_with_video(view.with_video);
+        page.set_picture(view.shown.as_ref().is_some_and(|shown| shown.picture));
+        page.set_camera(match view.camera {
+            CameraState::Off | CameraState::Broken => CallCamera::Off,
+            CameraState::Later => CallCamera::Later,
+            CameraState::On => CallCamera::On,
+        });
+        page.set_state(state_text(view).into());
         page.set_others(match &view.phase {
             Phase::Incoming | Phase::Over(_) => "".into(),
             _ if several => format!("Im Gespräch: {}", view.others.join(", ")).into(),
@@ -182,18 +196,21 @@ impl CallUi {
         });
     }
 
-    /// Who came and who left. The first one is no news.
+    /// Who came and who left, and whether the camera works. The first one is no news.
     fn show_news(&self, page: &Call, before: Option<&View>, view: &View) {
         let running = |view: &View| !matches!(view.phase, Phase::Incoming | Phase::Over(_));
-        let Some(before) = before.filter(|b| running(b) && running(view) && b.since.is_some())
-        else {
+        let Some(before) = before.filter(|b| running(b) && running(view)) else {
             return page.set_news("".into());
         };
         let new = |a: &View, b: &View| a.others.iter().find(|n| !b.others.contains(n)).cloned();
+        let known = before.since.is_some();
         let text = match (new(view, before), new(before, view)) {
-            (Some(name), _) => format!("{name} ist jetzt dabei"),
-            (None, Some(name)) => format!("{name} ist nicht mehr dabei"),
-            (None, None) => return,
+            _ if view.camera == CameraState::Broken && before.camera != view.camera => {
+                "Die Kamera funktioniert nicht".into()
+            }
+            (Some(name), _) if known => format!("{name} ist jetzt dabei"),
+            (None, Some(name)) if known => format!("{name} ist nicht mehr dabei"),
+            _ => return,
         };
         page.set_news(text.into());
         let app = self.app.clone();
@@ -229,8 +246,16 @@ fn close(page: &Call, clock: &Timer) {
 fn state_text(view: &View) -> String {
     let who = view.others.first().unwrap_or(&view.name);
     match &view.phase {
-        Phase::Incoming if *who == view.name => "ruft an".into(),
-        Phase::Incoming => format!("{who} ruft an"),
+        Phase::Incoming => {
+            let what = match view.with_video {
+                true => "ruft mit Video an",
+                false => "ruft an",
+            };
+            match *who == view.name {
+                true => what.into(),
+                false => format!("{who} {what}"),
+            }
+        }
         Phase::Calling => "Es klingelt …".into(),
         Phase::Waiting => "Noch niemand da".into(),
         Phase::Connecting => "Wird verbunden …".into(),

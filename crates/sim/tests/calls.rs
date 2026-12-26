@@ -7,107 +7,14 @@
 mod common;
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{device_as, new_account, page, server, store, Device};
+use common::calls::*;
+use common::{device_as, new_account, page, server};
 use p4m_app::calls::{Ending, Phase};
-use p4m_app::matrix::{Matrix, Update};
-use p4m_sim::host::PcHost;
-use p4m_sim::Sim;
 use p4m_ui::slint::{ComponentHandle, Model};
 use p4m_ui::{Call, CallStep, Chat, DoNotDisturb, Login, Page};
-use ruma::{OwnedRoomId, UserId};
-
-/// An app without screens.
-struct Peer {
-    matrix: Matrix,
-    host: Arc<PcHost>,
-    updates: Receiver<Update>,
-}
-
-impl Peer {
-    fn new(name: &str) -> Self {
-        let (updates, inbox) = channel();
-        let host = PcHost::new(updates, 660, 500);
-        let matrix = Matrix::start(host.clone(), store(), "peer".into());
-        matrix.login(server(), name.into(), name.into());
-        let peer = Self {
-            matrix,
-            host,
-            updates: inbox,
-        };
-        let end = Instant::now() + Duration::from_secs(20);
-        while let Ok(update) = peer.updates.recv_timeout(end - Instant::now()) {
-            if matches!(update, Update::Loaded) {
-                return peer;
-            }
-        }
-        panic!("no login");
-    }
-
-    fn phase(&self) -> Option<Phase> {
-        while self.updates.try_recv().is_ok() {}
-        self.matrix.calls().view().map(|view| view.phase)
-    }
-}
-
-fn step(sim: &Sim) -> CallStep {
-    sim.app.global::<Call>().get_step()
-}
-
-fn state(sim: &Sim) -> String {
-    sim.app.global::<Call>().get_state().into()
-}
-
-const ACCEPT: (f32, f32) = (640.0 + 170.0, 582.0);
-const DECLINE: (f32, f32) = (640.0 - 170.0, 582.0);
-const HANG_UP: (f32, f32) = (640.0, 630.0);
-const MUTE: (f32, f32) = (150.0, 630.0);
-const SHRINK: (f32, f32) = (50.0, 46.0);
-const BADGE: (f32, f32) = (180.0, 38.0);
-const PHONE: (f32, f32) = (1212.0, 38.0);
-
-fn tap(device: &mut Device, (x, y): (f32, f32)) {
-    device.sim.tap(x, y);
-}
-
-/// Both hear each other.
-fn talk(device: &mut Device, peer: &Peer) {
-    device.wait("talking", |sim| step(sim) == CallStep::Talking);
-    device.wait("talking at the other side", |_| {
-        peer.phase() == Some(Phase::Talking)
-    });
-    let host = device.host.clone();
-    device.wait("their voice", |_| host.hears());
-    device.wait("our voice", |_| peer.host.hears());
-}
-
-/// Hang up; the screen is free right after that.
-fn hang_up(device: &mut Device) {
-    let start = Instant::now();
-    tap(device, HANG_UP);
-    device.wait("free screen", |sim| step(sim) == CallStep::None);
-    assert!(start.elapsed() < Duration::from_millis(300));
-}
-
-fn over(device: &mut Device, peer: &Peer) {
-    device.wait("end", |sim| step(sim) == CallStep::None);
-    device.wait("end at the other side", |_| {
-        matches!(peer.phase(), None | Some(Phase::Over(_)))
-    });
-    let client = peer.matrix.client().unwrap();
-    let room = device.sim.app.global::<Chat>().get_room();
-    let room = OwnedRoomId::try_from(room.as_str()).unwrap();
-    device.wait("empty call", |_| {
-        client.with_room(&room, |r| r.call_members().count()) == Some(0)
-    });
-    // And here, because the first one in a call makes it ring.
-    device.wait("empty call here", |sim| {
-        sim.app.global::<Call>().get_in_room() == 0
-    });
-}
+use ruma::UserId;
 
 #[test]
 #[ignore = "needs testserver/up.sh"]
@@ -139,7 +46,7 @@ fn calls() {
     });
 
     println!("--- They call, we decline ---");
-    peer.matrix.call(&room);
+    peer.matrix.call(&room, false);
     device.wait("ringing", |sim| step(sim) == CallStep::Incoming);
     assert!(device.host.rings.load(Ordering::Relaxed));
     device.sim.shoot("call-1-incoming");
@@ -153,7 +60,7 @@ fn calls() {
     over(&mut device, &peer);
 
     println!("--- They call and give up ---");
-    peer.matrix.call(&room);
+    peer.matrix.call(&room, false);
     device.wait("ringing", |sim| step(sim) == CallStep::Incoming);
     peer.matrix.hang_up();
     device.wait("missed call", |sim| state(sim) == "Anruf verpasst");
@@ -163,7 +70,7 @@ fn calls() {
     over(&mut device, &peer);
 
     println!("--- They call, we accept, talk and hang up ---");
-    peer.matrix.call(&room);
+    peer.matrix.call(&room, false);
     device.wait("ringing", |sim| step(sim) == CallStep::Incoming);
     let start = Instant::now();
     tap(&mut device, ACCEPT);
@@ -198,7 +105,7 @@ fn calls() {
     device.wait("calling", |sim| step(sim) == CallStep::Calling);
     device.sim.shoot("call-6-calling");
     device.wait("ringing there", |_| peer.phase() == Some(Phase::Incoming));
-    peer.matrix.accept_call();
+    peer.matrix.accept_call(false);
     talk(&mut device, &peer);
     peer.matrix.hang_up();
     device.wait("their leaving", |sim| state(sim) == "Gespräch beendet");
@@ -207,7 +114,7 @@ fn calls() {
 
     println!("--- \"Do not disturb\": nothing rings, but the chat shows the call ---");
     device.sim.app.global::<DoNotDisturb>().set_on(true);
-    peer.matrix.call(&room);
+    peer.matrix.call(&room, false);
     device.wait("their call in the chat", |sim| {
         sim.app.global::<Call>().get_in_room() == 1
     });
@@ -259,7 +166,7 @@ fn calls() {
 
     println!("--- Both call at once ---");
     for _ in 0..3 {
-        peer.matrix.call(&room);
+        peer.matrix.call(&room, false);
         tap(&mut device, PHONE);
         talk(&mut device, &peer);
         assert!(!device.host.rings.load(Ordering::Relaxed));
@@ -276,7 +183,7 @@ fn calls() {
     // then the second one rings.
     device.wait("accepting", |sim| {
         if peer.phase() == Some(Phase::Incoming) {
-            peer.matrix.accept_call();
+            peer.matrix.accept_call(false);
         }
         step(sim) == CallStep::Talking && peer.phase() == Some(Phase::Talking)
     });

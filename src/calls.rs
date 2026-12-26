@@ -104,7 +104,7 @@ pub fn ring(on: bool) {
         name: "ring",
         stack: 16 * 1024,
         priority: MEDIA,
-        core: Core::Core1,
+        core: Some(Core::Core1),
     };
     if let Err(e) = task.spawn(work) {
         error!("no task to ring: {e}");

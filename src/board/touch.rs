@@ -1,7 +1,7 @@
 //! The touch controller (GT9271, GT911 protocol), polled in its own task so that
 //! drawing never costs a tap.
 
-use std::sync::mpsc::Sender;
+use p4m_core::channel::Sender;
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::EspError;

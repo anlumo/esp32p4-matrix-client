@@ -1,8 +1,8 @@
 //! The sound of a call between the connection and the host, which has the loudspeaker
 //! and the microphones.
 
+use p4m_core::channel::{Receiver, Sender, channel};
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

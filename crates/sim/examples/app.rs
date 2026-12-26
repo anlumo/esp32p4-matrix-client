@@ -9,8 +9,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+use p4m_core::channel::{channel, TryRecvError};
 use std::io::BufRead;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
 use p4m_sim::Sim;

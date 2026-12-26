@@ -6,17 +6,14 @@
 
 use std::collections::HashMap;
 
-use aes_gcm::aead::{AeadInOut, KeyInit};
-use aes_gcm::{Aes128Gcm, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::aes::{Gcm, NONCE, TAG, gcm};
 use crate::h264;
 
 const SALT: &[u8] = b"LKFrameEncryptionKey";
-const NONCE: usize = 12;
-const TAG: usize = 16;
 const NONCE_U8: u8 = NONCE as u8;
 /// The length of the nonce and the index of the key.
 const TRAILER: usize = 2;
@@ -47,16 +44,16 @@ impl Codec {
 }
 
 /// What the frames are encrypted with, made from the 32 bytes that the callers exchange.
-fn cipher(key: &[u8]) -> Aes128Gcm {
+fn cipher(key: &[u8]) -> Box<dyn Gcm> {
     let mut derived = Zeroizing::new([0; 16]);
     let hkdf = Hkdf::<Sha256>::new(Some(SALT), key);
     hkdf.expand(&[0; 128], &mut *derived).expect("not too long");
-    Aes128Gcm::new_from_slice(&*derived).expect("the right length")
+    gcm(&*derived)
 }
 
 /// Encrypts all that we send.
 pub struct Encryptor {
-    key: Option<(u8, Aes128Gcm)>,
+    key: Option<(u8, Box<dyn Gcm>)>,
     /// Random, for the case that the same key is used after joining again.
     prefix: [u8; NONCE - 4],
     /// Must not repeat with the same key. Enough for years.
@@ -77,6 +74,10 @@ impl Encryptor {
 
     pub fn set_key(&mut self, index: u8, key: &[u8]) {
         self.key = Some((index, cipher(key)));
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
     }
 
     /// `None` without a key, and if a video has no picture in it.
@@ -110,14 +111,14 @@ impl Encryptor {
     }
 
     fn seal(&mut self, frame: &mut Vec<u8>, readable: usize) -> Option<()> {
-        let (index, cipher) = self.key.as_ref()?;
+        let (index, cipher) = self.key.as_mut()?;
         self.count = self.count.checked_add(1)?;
         let mut nonce = [0; NONCE];
         nonce[..NONCE - 4].copy_from_slice(&self.prefix);
         nonce[NONCE - 4..].copy_from_slice(&self.count.to_be_bytes());
         let (header, rest) = frame.split_at_mut(readable);
-        let tag = cipher.encrypt_inout_detached(&Nonce::from(nonce), header, rest.into());
-        frame.extend_from_slice(&tag.ok()?);
+        let tag = cipher.seal(&nonce, header, rest)?;
+        frame.extend_from_slice(&tag);
         frame.extend_from_slice(&nonce);
         frame.extend([NONCE as u8, *index]);
         Some(())
@@ -134,7 +135,7 @@ pub enum Unreadable {
 
 /// The keys of the others by their identity on the server.
 #[derive(Default)]
-pub struct Decryptor(HashMap<String, Vec<(u8, Aes128Gcm)>>);
+pub struct Decryptor(HashMap<String, Vec<(u8, Box<dyn Gcm>)>>);
 
 impl Decryptor {
     pub fn set_key(&mut self, identity: &str, index: u8, key: &[u8]) {
@@ -151,7 +152,7 @@ impl Decryptor {
     }
 
     pub fn decrypt(
-        &self,
+        &mut self,
         identity: &str,
         codec: Codec,
         frame: &[u8],
@@ -168,17 +169,18 @@ impl Decryptor {
         let nonce = rest.split_last_chunk::<NONCE>();
         let (rest, nonce) = nonce.ok_or(Unreadable::Wrong)?;
         let (rest, tag) = rest.split_last_chunk::<TAG>().ok_or(Unreadable::Wrong)?;
-        let (length, nonce, tag) = (rest.len(), Nonce::from(*nonce), Tag::from(*tag));
+        let (length, nonce, tag) = (rest.len(), *nonce, *tag);
         if length < readable {
             return Err(Unreadable::Wrong);
         }
-        let keys = self.0.get(identity).into_iter().flatten();
+        let keys = self.0.get_mut(identity).into_iter().flatten();
         let mut keys = keys.filter(|(i, _)| *i == index);
         let (_, cipher) = keys.next().ok_or(Unreadable::NoKey(index))?;
         out.truncate(length);
         let (header, rest) = out.split_at_mut(readable);
-        let done = cipher.decrypt_inout_detached(&nonce, header, rest.into(), &tag);
-        done.map_err(|_| Unreadable::Wrong)?;
+        if !cipher.open(&nonce, header, rest, &tag) {
+            return Err(Unreadable::Wrong);
+        }
         Ok(out)
     }
 }
@@ -211,7 +213,7 @@ mod tests {
 
     #[test]
     fn there_and_back() {
-        let (mut encryptor, decryptor) = both();
+        let (mut encryptor, mut decryptor) = both();
         let key_frame: Vec<u8> = (0..200).map(|i| i & 0xfe).collect();
         let other_frame: Vec<u8> = (1..200).collect();
         for (codec, frame, readable) in [
@@ -230,7 +232,7 @@ mod tests {
 
     #[test]
     fn h264_can_be_sent_in_packets() {
-        let (mut encryptor, decryptor) = both();
+        let (mut encryptor, mut decryptor) = both();
         // In 300 tries there are enough cases of 00 00 01 in what comes out.
         for i in 0..300_u32 {
             let mut slice = vec![0x65, 0x88, 0x84, 0];
@@ -267,15 +269,15 @@ mod tests {
         let old = encryptor.encrypt(Codec::Opus, &[1, 2, 3]).unwrap();
         encryptor.set_key(4, &[8; 32]);
         let new = encryptor.encrypt(Codec::Opus, &[1, 2, 3]).unwrap();
-        let read = |d: &Decryptor, frame: &[u8]| d.decrypt("anna", Codec::Opus, frame);
-        assert_eq!(read(&decryptor, &new), Err(Unreadable::NoKey(4)));
+        let read = |d: &mut Decryptor, frame: &[u8]| d.decrypt("anna", Codec::Opus, frame);
+        assert_eq!(read(&mut decryptor, &new), Err(Unreadable::NoKey(4)));
         decryptor.set_key("anna", 4, &[8; 32]);
         // The last packets with the old one are still on their way.
-        assert!(read(&decryptor, &old).is_ok() && read(&decryptor, &new).is_ok());
+        assert!(read(&mut decryptor, &old).is_ok() && read(&mut decryptor, &new).is_ok());
         for index in 5..5 + MAX_KEYS as u8 {
             decryptor.set_key("anna", index, &KEY);
         }
-        assert_eq!(read(&decryptor, &old), Err(Unreadable::NoKey(3)));
+        assert_eq!(read(&mut decryptor, &old), Err(Unreadable::NoKey(3)));
     }
 
     #[test]
@@ -288,7 +290,7 @@ mod tests {
 
     #[test]
     fn changed_or_plain_frames_are_not_read() {
-        let (mut encryptor, decryptor) = both();
+        let (mut encryptor, mut decryptor) = both();
         let sent = encryptor.encrypt(Codec::Opus, &[1, 2, 3, 4]).unwrap();
         for at in 0..sent.len() {
             let mut changed = sent.clone();

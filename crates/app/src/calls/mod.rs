@@ -1,12 +1,16 @@
 //! Calls. Each has tasks of its own: one stays in the call and decides when it is over,
-//! one exchanges the keys, one keeps the connection to LiveKit, and the host has the
-//! sound. The screens get a [`View`] whenever something about it is different.
+//! one exchanges the keys, one keeps the connection to LiveKit, one has the camera and
+//! chooses whom to show, and the host has the sound. The screens get a [`View`] whenever
+//! something about it is different.
 
+mod pace;
 mod sound;
+mod stage;
+mod video;
 mod view;
 
+use p4m_core::channel::{Receiver, RecvTimeoutError, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -14,6 +18,7 @@ use log::{info, warn};
 use p4m_client::api::Error;
 use p4m_client::client::Client;
 use p4m_client::signal::Signal;
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::run;
 use p4m_livekit::session::{Event, Kind as Media, Session};
 use p4m_livekit::signal::End;
@@ -28,8 +33,10 @@ use ruma::{OwnedRoomId, RoomId};
 use crate::matrix::{Host, Update, error_text};
 pub use sound::{Hearing, Speaking};
 use sound::{Input, Pipe};
+use video::Videos;
+pub use video::{CAMERA_SIZE, Camera, MOST_BITS, Picture, Player};
 use view::Progress;
-pub use view::{Ending, Phase, View};
+pub use view::{CameraState, Ending, Phase, Shown, View};
 
 /// Nobody has answered. The others stop ringing after 90 s too.
 const RINGS: Duration = Duration::from_secs(90);
@@ -40,6 +47,8 @@ const BUSY: Duration = Duration::from_millis(1900);
 /// So often LiveKit may refuse us in a row.
 const REFUSALS: u32 = 3;
 const RETRY: Duration = Duration::from_secs(2);
+/// The camera needs less than a second to go off.
+const CAMERA_OFF: Duration = Duration::from_secs(10);
 
 /// Wakes the tasks of a call. Each remembers what it has seen.
 #[derive(Default)]
@@ -68,6 +77,8 @@ impl Wake {
 struct Active {
     client: Arc<Client>,
     room: OwnedRoomId,
+    /// The call that rang here and that the user has accepted.
+    accepted: Option<ring::Call>,
     progress: Mutex<Progress>,
     over: AtomicBool,
     wake: Wake,
@@ -77,6 +88,7 @@ struct Active {
     keys: Mutex<Vec<News>>,
     media: Mutex<Option<run::Call>>,
     pipe: Arc<Pipe>,
+    videos: Videos,
     start: Instant,
 }
 
@@ -155,7 +167,10 @@ impl Calls {
         if state.shown != view {
             if let Some(view) = &view {
                 let count = view.others.len();
-                info!("call: {:?}, {count} others", view.phase);
+                info!(
+                    "call: {:?}, {count} others, camera {:?}",
+                    view.phase, view.camera
+                );
             }
             state.shown = view.clone();
             self.host.report(Update::Call(view));
@@ -187,6 +202,8 @@ impl Calls {
             let view = active.progress().view(&active.room);
             let view = ending.clone().map(|ending| View {
                 phase: Phase::Over(ending),
+                camera: CameraState::Off,
+                shown: None,
                 ..view
             });
             self.show(&mut state, view);
@@ -202,8 +219,9 @@ impl Calls {
         active.wake.wake();
     }
 
-    /// Call the others in a room, or join the call that is there.
-    pub(crate) fn start(self: &Arc<Self>, client: Arc<Client>, room: &RoomId) {
+    /// Call the others in a room, or join the call that is there. `camera`: the user wants
+    /// to be seen.
+    pub(crate) fn start(self: &Arc<Self>, client: Arc<Client>, room: &RoomId, camera: bool) {
         let own = client.user().as_str();
         let look = |room: &p4m_client::room::Room| {
             let name = room.display_name(own).unwrap_or_default();
@@ -218,27 +236,31 @@ impl Calls {
         }
         let start = Instant::now();
         let (pipe, sounds, played) = Pipe::new(start);
+        let (running, camera_off) = channel();
+        let mut progress = Progress::new(name, direct);
+        progress.want_camera(camera);
         let active = Arc::new(Active {
             client,
             room: room.to_owned(),
-            progress: Mutex::new(Progress::new(name, direct)),
+            accepted: state.ringing.take().filter(|call| call.room == room),
+            progress: Mutex::new(progress),
             over: AtomicBool::new(false),
             wake: Default::default(),
             signals: Default::default(),
             keys: Default::default(),
             media: Default::default(),
             pipe,
+            videos: Videos::new(running),
             start,
         });
         // Who is there now can be gone before the first look.
         let others = names(&active, &active.others());
         active.progress().look(others, start);
-        state.ringing = None;
         state.active = Some(active.clone());
         drop(state);
         self.refresh(&active);
         let calls = self.clone();
-        let work = move || calls.stay(&active, sounds, &played);
+        let work = move || calls.stay(&active, sounds, &played, &camera_off);
         self.host.spawn("call", Box::new(work));
     }
 
@@ -248,10 +270,11 @@ impl Calls {
         active: &Arc<Active>,
         sounds: Receiver<Input>,
         played: &Receiver<()>,
+        camera_off: &Receiver<()>,
     ) {
         let _turn = self.turn.lock().unwrap();
         if active.is_over() {
-            return;
+            return active.turn_down();
         }
         let hearing = Hearing::new(active.pipe.clone(), sounds);
         let to = active.clone();
@@ -265,9 +288,16 @@ impl Calls {
             warn!("call: {e}");
             self.end(active, Some(Ending::Failed(error_text(&e))));
         }
+        active.turn_down();
         // An error is returned when the sound is over.
         if played.recv_timeout(BUSY + RETRY) == Err(RecvTimeoutError::Timeout) {
             warn!("the sound of the call does not end");
+        }
+        // There is only one camera for the next call. If the task has not started yet, it
+        // will not switch it on any more.
+        drop(active.videos.running());
+        if camera_off.recv_timeout(CAMERA_OFF) == Err(RecvTimeoutError::Timeout) {
+            warn!("the camera does not go off");
         }
     }
 
@@ -278,10 +308,14 @@ impl Calls {
             self.end(active, Some(Ending::Failed(reason.into())));
             return Ok(());
         };
+        let intent = match active.progress().view(room).camera {
+            CameraState::Off => Intent::Audio,
+            _ => Intent::Video,
+        };
         let own = Own {
             user: client.user().to_string(),
             device: client.device().into(),
-            intent: Intent::Audio,
+            intent,
             transport,
         };
         // Only who is in this list may have a key.
@@ -302,6 +336,9 @@ impl Calls {
             let work = move || work(&calls, &active, own);
             self.host.spawn(name, Box::new(work));
         }
+        let (calls, to) = (self.clone(), active.clone());
+        self.host
+            .spawn("videos", Box::new(move || calls.show_videos(&to)));
         let (mut last, mut result) = (0, Ok(()));
         while !active.is_over() {
             // This must not be late, so other tasks do what can take long.
@@ -320,7 +357,7 @@ impl Calls {
                     true => Kind::Ring,
                     false => Kind::Message,
                 };
-                match ring::call(client, room, membership, kind, Intent::Audio) {
+                match ring::call(client, room, membership, kind, intent) {
                     Ok(id) => {
                         let mut progress = active.progress();
                         progress.notification = Some(id);
@@ -432,29 +469,47 @@ impl Calls {
         session.publish(Media::Audio, (0, 0));
         session.mute(Media::Audio, active.progress().muted);
         let (sender, ended) = channel();
-        let to = active.clone();
+        let (to, host) = (active.clone(), self.host.clone());
         let on_event = move |_: &mut Session, event: Event| match event {
-            Event::Frame(frame) => to.pipe.push(Input::Frame(frame, to.pipe.now())),
-            Event::Gone { id } => to.pipe.push(Input::Gone(id)),
+            Event::Frame(frame) if frame.codec == Codec::Opus => {
+                to.pipe.push(Input::Frame(frame, to.pipe.now()));
+            }
             Event::Media(up) => {
                 info!("call: the media gets through: {up}");
                 to.progress().media = up;
                 to.wake.wake();
             }
-            Event::Track(track) => info!("call: {:?} of {}", track.kind, track.identity),
             Event::Ended(end) => {
                 to.progress().media = false;
                 let _ = sender.send(end);
                 to.wake.wake();
             }
             Event::Connected | Event::Interrupted => info!("call: {event:?}"),
-            Event::KeyFrameWanted => {}
+            event => {
+                match &event {
+                    Event::Gone { id } => to.pipe.push(Input::Gone(id.clone())),
+                    Event::Track(track) => {
+                        let on = if track.muted { "off" } else { "on" };
+                        info!("call: {:?} of {} is {on}", track.kind, track.identity);
+                    }
+                    _ => {}
+                }
+                let people = !matches!(event, Event::Frame(_) | Event::Bandwidth(_));
+                to.videos.hear(event, |codec| host.plays(codec));
+                if people {
+                    to.wake.wake();
+                }
+            }
         };
         {
             // Locked, so that no key comes in between.
             let mut media = active.media.lock().unwrap();
             if active.is_over() {
                 return None;
+            }
+            active.videos.prepare(&mut session);
+            if active.progress().camera_may_be_on() {
+                video::show_camera(&mut session, true);
             }
             let call = run::Call::start(self.host.net(), session, on_event);
             for key in &*active.keys.lock().unwrap() {
@@ -541,6 +596,9 @@ impl Calls {
             others: vec![caller],
             since: None,
             muted: false,
+            with_video: call.intent == Intent::Video,
+            camera: CameraState::Off,
+            shown: None,
         };
         state.ringing = Some(call);
         self.show(&mut state, Some(view));
@@ -599,6 +657,23 @@ impl Calls {
         self.refresh(&active);
     }
 
+    /// The user switches the camera on or off.
+    pub(crate) fn camera(&self, on: bool) {
+        let active = self.state.lock().unwrap().active.clone();
+        let Some(active) = active else { return };
+        active.progress().want_camera(on);
+        self.refresh(&active);
+        active.wake.wake();
+    }
+
+    /// Whether the call covers the screen. If not, nobody can see the videos.
+    pub(crate) fn cover_screen(&self, covers: bool) {
+        let active = self.state.lock().unwrap().active.clone();
+        let Some(active) = active else { return };
+        active.videos.hide(!covers);
+        active.wake.wake();
+    }
+
     /// Do not wait until the connection notices that it is of no use any more.
     pub(crate) fn network_is_up(&self) {
         let active = self.state.lock().unwrap().active.clone();
@@ -628,6 +703,16 @@ impl State {
 }
 
 impl Active {
+    /// If we never got as far as talking, it may still ring at the caller.
+    fn turn_down(&self) {
+        let talked = self.progress().view(&self.room).since.is_some();
+        if let Some(call) = self.accepted.as_ref().filter(|_| !talked)
+            && let Err(e) = call.decline(&self.client)
+        {
+            warn!("the caller does not know that we are gone: {e}");
+        }
+    }
+
     /// Wait this long, but not after the end.
     fn pause(&self, last: &mut u32, time: Duration) {
         let end = Instant::now() + time;

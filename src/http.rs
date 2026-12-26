@@ -300,18 +300,25 @@ impl Connection {
         if length > MAX_BODY {
             return Err(format!("the answer has {length} bytes, too many"));
         }
-        let mut body = Vec::with_capacity(length);
+        // Without enough memory only this request fails, not the whole program. The buffer
+        // must not grow beyond a known length: it doubles, and a photo has megabytes.
+        let no_memory = |_| "no memory for the answer".to_string();
+        let mut body: Vec<u8> = Vec::new();
+        body.try_reserve_exact(length).map_err(no_memory)?;
+        let mut part = vec![0_u8; RECEIVE_BUFFER];
         loop {
-            let start = body.len();
-            body.resize(start + RECEIVE_BUFFER, 0);
-            let to = body[start..].as_mut_ptr().cast();
+            let to = part.as_mut_ptr().cast();
             let n = unsafe { esp_http_client_read(self.client, to, RECEIVE_BUFFER as i32) };
-            body.truncate(start + n.max(0) as usize);
             match n {
                 0 => break,
                 n if n < 0 => return Err(fail("the answer broke off", -n)),
-                _ if body.len() > MAX_BODY => return Err("the answer is too large".into()),
-                _ => {}
+                n if body.len() + n as usize > MAX_BODY => {
+                    return Err("the answer is too large".into());
+                }
+                n => {
+                    body.try_reserve(n as usize).map_err(no_memory)?;
+                    body.extend_from_slice(&part[..n as usize]);
+                }
             }
         }
         if !unsafe { esp_http_client_is_complete_data_received(self.client) } {

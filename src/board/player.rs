@@ -2,7 +2,7 @@
 //! the pictures over, and the PPA scales and turns them when the screen is drawn.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use p4m_core::channel::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,6 +28,11 @@ const SHOW_AT_LEAST: Duration = Duration::from_millis(200);
 /// So often a key frame is requested until it comes.
 const ASK_EVERY: Duration = Duration::from_secs(1);
 
+/// Pictures handed to the screen, and those for which there was no time. Of all players,
+/// until somebody sets them back.
+pub static SHOWN: AtomicU32 = AtomicU32::new(0);
+pub static LEFT_OUT: AtomicU32 = AtomicU32::new(0);
+
 struct Frame {
     data: Vec<u8>,
     gap: bool,
@@ -42,7 +47,7 @@ pub struct Output {
 
 /// Runs until this is dropped.
 pub struct Player {
-    frames: Option<SyncSender<Frame>>,
+    frames: Option<Sender<Frame>>,
     waiting: Arc<AtomicU32>,
     /// A frame was left out because the decoder is too slow.
     gap: bool,
@@ -52,7 +57,7 @@ pub struct Player {
 
 impl Player {
     pub fn start(core: Core, output: Output) -> Result<Self, EspError> {
-        let (frames, inbox) = sync_channel(WAITING);
+        let (frames, inbox) = channel();
         let waiting = Arc::new(AtomicU32::new(0));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let work = Work {
@@ -91,17 +96,15 @@ impl Player {
     pub fn push(&mut self, data: Vec<u8>, gap: bool) {
         let Some(frames) = &self.frames else { return };
         let gap = gap || self.gap;
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-        self.gap = match frames.try_send(Frame { data, gap }) {
-            Ok(()) => false,
-            Err(e) => {
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
-                if matches!(e, TrySendError::Full(_)) && !self.gap {
-                    warn!("video: the decoder is too slow");
-                }
-                true
+        if self.waiting.load(Ordering::Relaxed) as usize >= WAITING {
+            if !self.gap {
+                warn!("video: the decoder is too slow");
             }
-        };
+            self.gap = true;
+            return;
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        self.gap = frames.send(Frame { data, gap }).is_err();
     }
 
     /// What was done since the last call.
@@ -143,6 +146,7 @@ impl Work {
                 Ok(Some(picture)) => {
                     self.asked = None;
                     if late && self.shown.elapsed() < SHOW_AT_LEAST {
+                        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     self.shown = start;
@@ -150,11 +154,14 @@ impl Work {
                     match copy(&picture, &mut self.pictures, self.output.area) {
                         Ok(Some(copy)) => {
                             stats.shown += 1;
+                            SHOWN.fetch_add(1, Ordering::Relaxed);
                             stats.copying += start.elapsed();
                             (self.output.show)(copy);
                         }
                         // The screen is busy with all of them; it gets the next one.
-                        Ok(None) => {}
+                        Ok(None) => {
+                            LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(e) => error!("video: no memory for the pictures: {e}"),
                     }
                 }

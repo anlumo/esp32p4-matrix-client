@@ -124,9 +124,9 @@ impl Ui {
             to.matrix.logout();
         });
         let to = ui.clone();
-        app.global::<Call>().on_start(move || {
+        app.global::<Call>().on_start(move |camera| {
             if let Some(room) = &*to.open.borrow() {
-                to.matrix.call(room);
+                to.matrix.call(room, camera);
             }
         });
         ui.connect_verify(app);

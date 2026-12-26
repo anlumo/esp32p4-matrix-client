@@ -1,8 +1,8 @@
 //! Loudspeaker (ES8311) and microphones (ES7210), both on one I2S port. The order
 //! and the values of the registers are those of Espressif's `esp_codec_dev`.
 
+use p4m_core::channel::{RecvTimeoutError, channel};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -456,7 +456,7 @@ fn call_task(name: &str, core: Core) -> Task<'_> {
         name,
         stack: CALL_STACK,
         priority: SOUND,
-        core,
+        core: Some(core),
     }
 }
 

@@ -13,9 +13,9 @@
 //!
 //! Answers are a line with the kind and the length in bytes, then the bytes.
 
+use p4m_core::channel::Sender;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,7 @@ pub fn command(
         ("ppa", []) => measure_ppa(),
         ("play", &[core, x, y, w, h, seconds, own, camera]) => {
             let area = Area { x, y, w, h };
+            let _shows = super::Shows::new();
             let seconds = Duration::from_secs(seconds as u64);
             let result = play(
                 core_number(core),

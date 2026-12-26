@@ -1,4 +1,5 @@
-//! How long the encryption of a call takes, for measurements on the board.
+//! How long the encryption of a call takes, for measurements on the board. The last one,
+//! `srtp-128`, is always in software.
 
 use std::fmt::Write;
 use std::time::Instant;
@@ -30,7 +31,7 @@ pub fn encryption(bytes: usize) -> String {
     });
 
     // What is in a packet after the encryption between the callers.
-    let srtp = str0m_rust_crypto::default_provider().srtp_provider;
+    let srtp = crate::aes::provider().srtp_provider;
     let (header, iv) = ([0x80; 20], [1; 12]);
     let mut packet = vec![0; sealed.len() + 16];
     let mut plain = vec![0; sealed.len()];

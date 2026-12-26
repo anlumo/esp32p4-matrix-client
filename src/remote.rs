@@ -19,12 +19,15 @@
 //!   another connection
 
 pub mod calls;
+mod profile;
 mod sound;
 mod video;
 
+use p4m_core::channel::{RecvTimeoutError, Sender, channel};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{RecvTimeoutError, Sender, TrySendError, channel, sync_channel};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,6 +126,29 @@ fn answer(mut stream: &TcpStream, events: &Sender<Event>, matrix: &Matrix) -> st
     }
 }
 
+/// Tests that show videos without a call.
+static SHOWS: AtomicU32 = AtomicU32::new(0);
+
+pub fn shows_videos() -> bool {
+    SHOWS.load(Ordering::Relaxed) > 0
+}
+
+/// Videos are shown as long as this exists.
+struct Shows;
+
+impl Shows {
+    fn new() -> Self {
+        SHOWS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Shows {
+    fn drop(&mut self) {
+        SHOWS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The video that runs.
 static VIDEO: Mutex<Option<Arc<Control>>> = Mutex::new(None);
 
@@ -137,6 +163,7 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
             pictures(stream, mode(width), count)?
         }
         ("video", &[size, kbits, preview, x, y, seconds, fps, width]) => {
+            let _shows = Shows::new();
             let mode = (width > 0).then(|| mode(width));
             let start = |preview, encoding| Video::start(preview, encoding, fps as u32, mode);
             let result = video(

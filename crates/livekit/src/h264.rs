@@ -40,6 +40,16 @@ fn is_slice(unit: &[u8]) -> bool {
     matches!(kind(unit), SLICE | KEY_SLICE)
 }
 
+/// Whether the picture stands for itself and brings its settings.
+pub(crate) fn is_key(frame: &[u8]) -> bool {
+    let units = units(frame);
+    let has = |what| {
+        let mut units = units.iter();
+        units.any(|(from, to)| kind(&frame[*from..*to]) == what)
+    };
+    has(SETTINGS) && has(KEY_SLICE)
+}
+
 /// How much of a frame is readable. `None` if there is no picture in it.
 pub(crate) fn readable(frame: &[u8]) -> Option<usize> {
     let units = units(frame);

@@ -1,11 +1,12 @@
 //! Loading the pictures of chats.
 
-use std::io::{Cursor, Read};
+use std::cell::Cell;
+use std::io::Read;
 use std::time::Instant;
 
 use log::info;
 use matrix_sdk_crypto::AttachmentDecryptor;
-use p4m_core::picture::{self, JpegUnit, Pixels};
+use p4m_core::picture::{self, Breath, JpegUnit, Pixels};
 use ruma::api::client::authenticated_media::{get_content, get_content_thumbnail};
 use ruma::events::room::EncryptedFile;
 use ruma::media::Method;
@@ -15,9 +16,10 @@ use crate::api::Error;
 use crate::client::Client;
 use crate::room::{File, Image};
 
-/// An encrypted one is in memory twice for a moment. Photos of phones mostly have 2 to
-/// 5 MB.
+/// Photos of phones mostly have 2 to 5 MB.
 const MAX_FILE: usize = 6 << 20;
+/// During a call, which needs the memory and the time for itself.
+const MAX_IN_CALL: usize = 2 << 20;
 
 /// Why there is no picture.
 #[derive(Debug)]
@@ -64,7 +66,7 @@ enum Source<'a> {
 }
 
 /// What to try, the best first.
-fn sources(image: &Image, large: bool) -> Vec<Source<'_>> {
+fn sources(image: &Image, whole_first: bool) -> Vec<Source<'_>> {
     let whole = Source::File(&image.file);
     let small = if image.file.secret.is_none() {
         Some(Source::FromServer(&image.file))
@@ -72,7 +74,7 @@ fn sources(image: &Image, large: bool) -> Vec<Source<'_>> {
         image.thumbnail.as_ref().map(Source::File)
     };
     let mut sources: Vec<_> = small.into_iter().chain([whole]).collect();
-    if large {
+    if whole_first {
         sources.reverse();
     }
     sources
@@ -80,18 +82,20 @@ fn sources(image: &Image, large: bool) -> Vec<Source<'_>> {
 
 impl Client {
     /// Load a picture and make it fit into this size. `large` is for looking at it, the
-    /// other one for the conversation. Takes seconds.
+    /// other one for the conversation. Takes seconds. `in_call`: a smaller version has to
+    /// be enough, if there is one.
     pub fn load_picture(
         &self,
         image: &Image,
         large: bool,
+        in_call: bool,
         max: (u32, u32),
         unit: Option<&dyn JpegUnit>,
     ) -> Result<Pixels> {
         let mut failure = None;
-        for source in sources(image, large) {
+        for source in sources(image, large && !in_call) {
             let start = Instant::now();
-            let loaded = self.load(source, max);
+            let loaded = self.load(source, max, if in_call { MAX_IN_CALL } else { MAX_FILE });
             let loading = start.elapsed();
             let result = loaded.and_then(|data| {
                 let start = Instant::now();
@@ -109,6 +113,10 @@ impl Client {
                 // What is wrong with the picture itself says more than that the server
                 // could not make it smaller.
                 Err(e) if matches!(source, Source::File(f) if *f == image.file) => {
+                    info!(
+                        "whole picture, after {} ms: {e}",
+                        start.elapsed().as_millis()
+                    );
                     failure = Some(e);
                 }
                 Err(e) => {
@@ -120,7 +128,7 @@ impl Client {
         Err(failure.unwrap_or(PictureError::Broken))
     }
 
-    fn load(&self, source: Source, max: (u32, u32)) -> Result<Vec<u8>> {
+    fn load(&self, source: Source, max: (u32, u32), most: usize) -> Result<Vec<u8>> {
         let (Source::File(file) | Source::FromServer(file)) = source;
         let url = <&MxcUri>::from(&*file.url);
         let (server, id) = url.parts().map_err(|_| PictureError::Broken)?;
@@ -133,13 +141,13 @@ impl Client {
         } else {
             // Saves loading it. A sender who lies is stopped by the limit below and that
             // of the HTTP client.
-            if file.size.is_some_and(|size| size > MAX_FILE as u64) {
+            if file.size.is_some_and(|size| size > most as u64) {
                 return Err(PictureError::TooLarge);
             }
             self.api.download(get_content::v1::Request::new(id, server))
         };
         let data = data.map_err(PictureError::Request)?;
-        if data.len() > MAX_FILE {
+        if data.len() > most {
             return Err(PictureError::TooLarge);
         }
         match &file.secret {
@@ -149,23 +157,58 @@ impl Client {
     }
 }
 
-/// Fails if the file is not the one that was encrypted.
-fn decrypt(data: Vec<u8>, secret: &serde_json::Value) -> Result<Vec<u8>> {
+/// What is still encrypted, in a buffer that is overwritten from its beginning.
+struct Rest<'a> {
+    data: &'a [Cell<u8>],
+    at: usize,
+}
+
+impl Read for Rest<'_> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let from = &self.data[self.at..];
+        let count = from.len().min(to.len());
+        for (to, from) in to.iter_mut().zip(from) {
+            *to = from.get();
+        }
+        self.at += count;
+        Ok(count)
+    }
+}
+
+/// Fails if the file is not the one that was encrypted. A photo is there only once: the
+/// memory of the board has no place for a second one.
+fn decrypt(mut data: Vec<u8>, secret: &serde_json::Value) -> Result<Vec<u8>> {
     let secret: EncryptedFile =
         serde_json::from_value(secret.clone()).map_err(|_| PictureError::Broken)?;
-    let mut plain = Vec::new();
-    let reserved = plain.try_reserve_exact(data.len() + 1);
-    reserved.map_err(|_| PictureError::TooLarge)?;
-    let mut data = Cursor::new(data);
-    let decryptor = AttachmentDecryptor::new(&mut data, secret.into());
+    let cells = Cell::from_mut(&mut data[..]).as_slice_of_cells();
+    let mut rest = Rest { data: cells, at: 0 };
+    let decryptor = AttachmentDecryptor::new(&mut rest, secret.into());
     let mut decryptor = decryptor.map_err(|_| PictureError::Broken)?;
-    let read = decryptor.read_to_end(&mut plain);
-    read.map_err(|_| PictureError::Broken)?;
-    Ok(plain)
+    let mut part = vec![0; 16 * 1024];
+    let mut done = 0;
+    let mut breath = Breath::default();
+    loop {
+        breath.take();
+        // The last time, this compares the checksum.
+        let count = decryptor.read(&mut part);
+        let count = count.map_err(|_| PictureError::Broken)?;
+        if count == 0 {
+            break;
+        }
+        // As long as what was read, so never ahead of it.
+        for (to, from) in cells[done..].iter().zip(&part[..count]) {
+            to.set(*from);
+        }
+        done += count;
+    }
+    data.truncate(done);
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use matrix_sdk_crypto::AttachmentEncryptor;
 
     use super::*;

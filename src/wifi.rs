@@ -9,8 +9,8 @@
 //! switched off for every search.
 
 use core::ffi::{c_char, c_void};
+use p4m_core::channel::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::OnceLock;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;

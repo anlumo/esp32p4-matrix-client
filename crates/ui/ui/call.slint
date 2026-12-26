@@ -3,9 +3,12 @@ import { Avatar, IconButton, Icon, Icons, Slider } from "widgets.slint";
 
 export enum CallStep { none, incoming, calling, waiting, connecting, talking, interrupted, over }
 
+// `later`: it goes on as soon as somebody else is there.
+export enum CallCamera { off, later, on }
+
 export global Call {
     in property <CallStep> step;
-    // Of the room: the other person, or the group.
+    // Of the room: the other person, or the group. With videos, of whoever is shown.
     in property <string> name;
     in property <string> initials;
     in property <color> disc;
@@ -19,23 +22,52 @@ export global Call {
     in property <string> news;
     // So many devices are in the call of the open room.
     in property <int> in-room;
+    // The caller wants to see us too.
+    in property <bool> with-video;
+    in property <CallCamera> camera;
+    // There is a video of whoever is shown.
+    in property <bool> picture;
 
     // The chats are on the screen, and the call only in their corner.
     in-out property <bool> small;
     // It covers the whole screen.
     out property <bool> open: step != CallStep.none && !small;
+    // There is room for videos, see `Places`.
+    out property <bool> videos: step != CallStep.none && step != CallStep.incoming
+        && step != CallStep.over && (picture || camera == CallCamera.on);
 
-    callback start();
-    callback accept();
+    callback start(camera: bool);
+    callback accept(camera: bool);
     callback decline();
     callback hang-up();
     // Read why it is over.
     callback close();
     callback mute(muted: bool);
+    callback switch-camera(on: bool);
+    // `small` has changed.
+    callback cover-screen(covers: bool);
     // The loudspeaker, in percent.
     in property <int> volume;
     callback show-volume(percent: int);
     callback keep-volume(percent: int);
+
+    public function shrink(new: bool) {
+        small = new;
+        cover-screen(!new);
+    }
+}
+
+// Where the firmware draws the videos, on top of everything that is here. The same
+// numbers are in src/videos.rs.
+export global Places {
+    out property <length> other-x: 0px;
+    out property <length> other-y: 16px;
+    out property <length> other-width: 960px;
+    out property <length> other-height: 540px;
+    out property <length> own-x: 1030px;
+    out property <length> own-y: 92px;
+    out property <length> own-width: 180px;
+    out property <length> own-height: 320px;
 }
 
 global CallIcons {
@@ -73,8 +105,7 @@ component Labelled inherits Rectangle {
     }
 }
 
-// Who it is and how the call is going. Belongs into the middle of the picture of the
-// others as long as there is none.
+// Who it is and how the call is going, as long as there is no picture of them.
 component Person inherits Rectangle {
     Avatar {
         x: (parent.width - self.width) / 2;
@@ -105,7 +136,8 @@ component Person inherits Rectangle {
     Text {
         y: 282px;
         width: parent.width;
-        text: Call.others;
+        text: Call.camera == CallCamera.later && Call.step != CallStep.over
+            ? "Deine Kamera geht an, sobald jemand da ist" : Call.others;
         font-size: Theme.body;
         color: Theme.muted;
         horizontal-alignment: center;
@@ -113,11 +145,75 @@ component Person inherits Rectangle {
     }
 }
 
+component Line inherits Text {
+    x: 12px;
+    width: 296px;
+    font-size: Theme.body;
+    color: Theme.muted;
+    horizontal-alignment: center;
+    overflow: elide;
+}
+
+// To the right of the large picture: our own one, and what has no place in the other.
+component SideColumn inherits Rectangle {
+    if Call.camera == CallCamera.on: Rectangle {
+        x: Places.own-x - root.x;
+        y: Places.own-y;
+        width: Places.own-width;
+        height: Places.own-height;
+        background: Theme.panel;
+        Text {
+            width: parent.width;
+            text: "Kamera startet";
+            font-size: Theme.small;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if Call.camera == CallCamera.on: Rectangle {
+        y: Places.own-y + Places.own-height + 10px;
+        height: 26px;
+        Rectangle {
+            x: seen.x - 20px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: Theme.danger;
+        }
+        seen := Text {
+            x: (parent.width - self.preferred-width) / 2 + 10px;
+            width: self.preferred-width;
+            text: "Du bist zu sehen";
+            font-size: Theme.small;
+            color: Theme.text;
+        }
+    }
+    if Call.picture: Rectangle {
+        y: 458px;
+        height: 100px;
+        Line {
+            y: 0;
+            text: Call.name;
+            font-size: Theme.title;
+            color: Theme.text;
+        }
+        Line {
+            y: 36px;
+            text: Call.step == CallStep.talking ? Call.duration : Call.state;
+            color: Call.step == CallStep.interrupted ? Theme.warning : Theme.muted;
+        }
+        Line {
+            y: 66px;
+            text: Call.news != "" ? Call.news : Call.others;
+            font-size: Theme.small;
+        }
+    }
+}
+
 export component CallView inherits Rectangle {
     background: Theme.bg;
-    // For the video: our own picture in portrait format gets a column on the right, 9:16.
-    in property <bool> own-video;
-    property <length> own-width: own-video ? 320px : 0px;
+    property <length> column: Call.videos ? 320px : 0px;
     property <length> bar-height: 148px;
     property <bool> running: Call.step != CallStep.incoming && Call.step != CallStep.over;
 
@@ -128,15 +224,31 @@ export component CallView inherits Rectangle {
     stage := Rectangle {
         x: 0;
         y: 0;
-        width: root.width - root.own-width;
+        width: root.width - root.column;
         height: root.height - root.bar-height;
-        Person {
+        if !Call.videos || !Call.picture: Person {
             x: 40px;
             y: (parent.height - self.height) / 2 + 20px;
             width: parent.width - 80px;
             height: 330px;
         }
-        if Call.news != "": Rectangle {
+        if Call.videos && Call.picture: Rectangle {
+            x: Places.other-x;
+            y: Places.other-y;
+            width: Places.other-width;
+            height: Places.other-height;
+            background: black;
+            // Narrow enough for a portrait picture to cover it.
+            Text {
+                width: parent.width;
+                text: "Bild kommt …";
+                font-size: Theme.body;
+                color: Theme.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if Call.news != "" && !(Call.videos && Call.picture): Rectangle {
             y: 24px;
             width: min(parent.width - 200px, news.preferred-width + 40px);
             height: 48px;
@@ -153,12 +265,19 @@ export component CallView inherits Rectangle {
             }
         }
     }
+    if Call.videos: SideColumn {
+        x: root.width - root.column;
+        y: 0;
+        width: root.column;
+        height: stage.height;
+    }
 
     if root.running: IconButton {
-        x: 20px;
+        // Next to the video, not below it.
+        x: Call.videos ? root.width - root.column + 16px : 20px;
         y: 16px;
         commands: CallIcons.shrink;
-        clicked => { Call.small = true; }
+        clicked => { Call.shrink(true); }
     }
 
     // --- What one can do ---
@@ -166,7 +285,7 @@ export component CallView inherits Rectangle {
         y: parent.height - 190px;
         height: 150px;
         Labelled {
-            x: parent.width / 2 - 260px;
+            x: parent.width / 2 - 360px;
             size: 104px;
             text: "Ablehnen";
             commands: Icons.hang-up;
@@ -175,13 +294,22 @@ export component CallView inherits Rectangle {
             clicked => { Call.decline(); }
         }
         Labelled {
-            x: parent.width / 2 + 80px;
+            x: parent.width / 2 - 90px;
             size: 104px;
-            text: "Annehmen";
+            text: "Ohne Kamera";
             commands: Icons.phone;
             face: Theme.accent;
             face-pressed: Theme.accent-pressed;
-            clicked => { Call.accept(); }
+            clicked => { Call.accept(false); }
+        }
+        Labelled {
+            x: parent.width / 2 + 180px;
+            size: 104px;
+            text: "Mit Kamera";
+            commands: Icons.video;
+            face: Theme.accent;
+            face-pressed: Theme.accent-pressed;
+            clicked => { Call.accept(true); }
         }
     }
     if root.running: Rectangle {
@@ -195,6 +323,15 @@ export component CallView inherits Rectangle {
             commands: Call.muted ? Icons.mic-off : Icons.mic;
             face: Call.muted ? Theme.danger-pressed : Theme.raised;
             clicked => { Call.mute(!Call.muted); }
+        }
+        Labelled {
+            x: 260px;
+            y: 18px;
+            text: Call.camera == CallCamera.on ? "Kamera ist an"
+                : Call.camera == CallCamera.later ? "Kamera wartet" : "Kamera ist aus";
+            commands: Call.camera == CallCamera.off ? Icons.video-off : Icons.video;
+            face: Call.camera == CallCamera.off ? Theme.raised : Theme.accent-pressed;
+            clicked => { Call.switch-camera(Call.camera == CallCamera.off); }
         }
         Labelled {
             y: 18px;
@@ -241,7 +378,7 @@ export component CallBadge inherits Rectangle {
         x: 14px;
         width: 22px;
         height: 22px;
-        commands: Icons.phone;
+        commands: Call.camera == CallCamera.on ? Icons.video : Icons.phone;
         color: Theme.bg;
     }
     Text {
@@ -252,5 +389,5 @@ export component CallBadge inherits Rectangle {
         color: Theme.bg;
         horizontal-alignment: center;
     }
-    touch := TouchArea { clicked => { Call.small = false; } }
+    touch := TouchArea { clicked => { Call.shrink(false); } }
 }

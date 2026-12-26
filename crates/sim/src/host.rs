@@ -1,13 +1,14 @@
 //! What the app needs from the PC: network, tasks, and made-up sound for calls.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use p4m_core::channel::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use p4m_app::calls::{Hearing, Speaking};
+use p4m_app::calls::{Camera, Hearing, Picture, Player, Speaking};
 use p4m_app::matrix::{Host, Update};
 use p4m_client::api::Http;
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::run::Net;
 use p4m_sound::meter::Meter;
 use p4m_sound::{STEP, VOICE_RATE};
@@ -21,6 +22,24 @@ pub struct PcHost {
     /// Listens to what is played, for the tone of the other side.
     pub meter: Arc<Mutex<Meter>>,
     pub rings: AtomicBool,
+    pub camera: Arc<MadeUpCamera>,
+    /// Pictures of others that arrived as they were sent.
+    pub seen: Arc<AtomicU32>,
+    /// There is not enough time for everything.
+    pub busy: AtomicBool,
+    start: Instant,
+}
+
+/// What the tests want to know about the camera.
+#[derive(Default)]
+pub struct MadeUpCamera {
+    pub on: AtomicBool,
+    /// How often it was switched on.
+    pub starts: AtomicU32,
+    pub broken: AtomicBool,
+    /// Pictures per second.
+    pub rate: AtomicU32,
+    key_frame: AtomicBool,
 }
 
 impl PcHost {
@@ -30,6 +49,10 @@ impl PcHost {
             voice,
             meter: Arc::new(Mutex::new(Meter::new(other))),
             rings: AtomicBool::new(false),
+            camera: Default::default(),
+            seen: Default::default(),
+            busy: AtomicBool::new(false),
+            start: Instant::now(),
         })
     }
 
@@ -83,6 +106,111 @@ impl Host for PcHost {
 
     fn ring(&self, on: bool) {
         self.rings.store(on, Ordering::Relaxed);
+    }
+
+    fn camera(&self, mut send: Box<dyn FnMut(Picture) + Send>) -> Result<Box<dyn Camera>, String> {
+        let camera = self.camera.clone();
+        if camera.broken.load(Ordering::Relaxed) {
+            return Err("it is broken".into());
+        }
+        assert!(!camera.on.swap(true, Ordering::Relaxed), "on twice");
+        camera.starts.fetch_add(1, Ordering::Relaxed);
+        camera.key_frame.store(true, Ordering::Relaxed);
+        camera.rate.store(15, Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, start) = (stop.clone(), self.start);
+        let task = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let key = camera.key_frame.swap(false, Ordering::Relaxed);
+                send(Picture {
+                    data: picture(key),
+                    time: start.elapsed(),
+                });
+                std::thread::sleep(Duration::from_secs(1) / camera.rate.load(Ordering::Relaxed));
+            }
+            camera.on.store(false, Ordering::Relaxed);
+        });
+        Ok(Box::new(Running {
+            camera: self.camera.clone(),
+            stop,
+            task: Some(task),
+        }))
+    }
+
+    fn is_late(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+
+    fn plays(&self, _: Codec) -> bool {
+        true
+    }
+
+    fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>> {
+        Some(Box::new(Watching {
+            seen: self.seen.clone(),
+            broken: true,
+            want_key_frame,
+        }))
+    }
+}
+
+/// The end of every made-up picture.
+const CONTENT: [u8; 200] = [0x5A; 200];
+
+/// Looks like H.264, with the settings of a real encoder, but nobody can decode it.
+fn picture(key: bool) -> Vec<u8> {
+    const SETTINGS: [u8; 19] = [
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0a, 0xf8, 0x41, 0xa2, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+    ];
+    let (settings, kind) = if key {
+        (&SETTINGS[..], 0x65)
+    } else {
+        (&[][..], 0x41)
+    };
+    [settings, &[0, 0, 0, 1, kind, 0x88, 0x80], &CONTENT].concat()
+}
+
+struct Running {
+    camera: Arc<MadeUpCamera>,
+    stop: Arc<AtomicBool>,
+    task: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Camera for Running {
+    fn set_bitrate(&self, _: u32) {}
+
+    fn set_rate(&self, pictures: u32) {
+        self.camera.rate.store(pictures, Ordering::Relaxed);
+    }
+
+    fn request_key_frame(&self) {
+        self.camera.key_frame.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.take().unwrap().join().unwrap();
+    }
+}
+
+struct Watching {
+    seen: Arc<AtomicU32>,
+    /// As a decoder, it needs a picture that stands for itself after a gap.
+    broken: bool,
+    want_key_frame: Box<dyn FnMut() + Send>,
+}
+
+impl Player for Watching {
+    fn push(&mut self, data: Vec<u8>, gap: bool) {
+        let key = data.get(4) == Some(&0x67);
+        self.broken = (self.broken || gap) && !key;
+        if self.broken {
+            (self.want_key_frame)();
+        } else if data.ends_with(&CONTENT) {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

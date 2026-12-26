@@ -25,7 +25,7 @@ PITCH = 660
 SPEAKER = 20
 # So much of a beep is its lowest tone, a little less when the sound is stretched.
 BEEPS = 0.6
-ACCEPT, DECLINE, HANG_UP = (810, 582), (470, 582), (640, 630)
+ACCEPT, DECLINE, HANG_UP = (640, 582), (370, 582), (640, 630)
 SHRINK, BADGE = (50, 46), (180, 38)
 COMPOSER, BACKSPACE = (800, 680), (1187, 600)
 

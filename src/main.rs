@@ -15,11 +15,12 @@ mod remote;
 mod screen;
 mod settings;
 mod tasks;
+mod videos;
 mod wifi;
 
+use p4m_core::channel::{RecvTimeoutError, channel};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::*;
@@ -49,12 +50,10 @@ pub enum Event {
     Matrix(Update),
     /// The pixels on the glass, for a screenshot.
     #[cfg(feature = "remote")]
-    Shot(std::sync::mpsc::Sender<Vec<u8>>),
+    Shot(p4m_core::channel::Sender<Vec<u8>>),
     /// What the camera sees, to lie on top of the screen.
-    #[cfg(feature = "remote")]
     Preview(Option<board::ppa::Picture>),
     /// The video of somebody else, to lie on top of the screen.
-    #[cfg(feature = "remote")]
     Shared(Option<std::sync::Arc<board::ppa::Shared>>),
 }
 
@@ -63,6 +62,7 @@ fn main() {
     esp_idf_svc::log::EspLogger::initialize_default();
     info!("=== Matrix client {} ===", env!("CARGO_PKG_VERSION"));
     clock::start_at_build_time();
+    p4m_livekit::aes::use_hardware(board::gcm::hardware);
 
     let settings = Settings::open().expect("open the settings");
     let display = Display::new().expect("set up the display");
@@ -113,9 +113,7 @@ fn main() {
                     setup.show(&screen.app, event);
                 }
                 Event::Matrix(update) => setup.ui.update(update),
-                #[cfg(feature = "remote")]
                 Event::Preview(picture) => screen.set_preview(picture),
-                #[cfg(feature = "remote")]
                 Event::Shared(picture) => screen.set_shared(picture),
                 #[cfg(feature = "remote")]
                 Event::Shot(to) => {
@@ -132,6 +130,15 @@ fn main() {
         if screen.long_press() && !held {
             info!("long press: WiFi setup");
             screen.app.global::<Nav>().invoke_show_wifi();
+        }
+        let call = screen.app.global::<Call>();
+        let visible = call.get_open() && call.get_videos();
+        #[cfg(feature = "remote")]
+        let visible = visible || remote::shows_videos();
+        drop(call);
+        if !visible {
+            // The next one can still be on its way when the user looks at the chats.
+            screen.hide_videos();
         }
         sleep = screen.update();
         if memory_logged.elapsed() > Duration::from_secs(60) {

@@ -6,20 +6,21 @@
 
 mod common;
 
+use p4m_core::channel::channel;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{new_account, person, server, texts, Device};
 use http::{Request, Response};
-use p4m_app::calls::{Hearing, Speaking};
+use p4m_app::calls::{self, Camera, Hearing, Player, Speaking};
 use p4m_app::matrix::{Host, Matrix, Update};
 use p4m_app::ui::Ui;
 use p4m_client::api::Http;
 use p4m_client::client::Client;
 use p4m_client::room::Body;
 use p4m_core::kv::{Kv, MemoryFlash};
+use p4m_livekit::crypt::Codec;
 use p4m_livekit::run::Net;
 use p4m_sim::host::PcHost;
 use p4m_sim::Sim;
@@ -67,6 +68,21 @@ impl Host for GateHost {
     }
     fn converse(&self, hearing: Hearing, speaking: Speaking) {
         self.0.converse(hearing, speaking);
+    }
+    fn camera(
+        &self,
+        send: Box<dyn FnMut(calls::Picture) + Send>,
+    ) -> Result<Box<dyn Camera>, String> {
+        self.0.camera(send)
+    }
+    fn plays(&self, codec: Codec) -> bool {
+        self.0.plays(codec)
+    }
+    fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>> {
+        self.0.player(want_key_frame)
+    }
+    fn is_late(&self) -> bool {
+        self.0.is_late()
     }
     fn ring(&self, on: bool) {
         self.0.ring(on);

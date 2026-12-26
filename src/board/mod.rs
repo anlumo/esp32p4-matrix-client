@@ -1,7 +1,7 @@
 //! What is on the board: panel, touch, and the I2C bus that touch, audio codecs
 //! and camera share.
 
-// Nothing but the test aid (src/remote.rs) uses the camera and shows video yet.
+// Some of it is only for the test aid (src/remote.rs).
 macro_rules! camera_modules {
     ($($name:ident),*) => {
         $(#[cfg_attr(not(feature = "remote"), allow(dead_code))]
@@ -12,6 +12,7 @@ macro_rules! camera_modules {
 pub mod audio;
 camera_modules!(camera, h264, memory, ov5647, player, ppa, video);
 pub mod display;
+pub mod gcm;
 #[cfg(feature = "remote")]
 pub mod load;
 #[rustfmt::skip]

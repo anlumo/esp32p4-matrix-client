@@ -10,6 +10,7 @@
 //! - [`run::Call`] runs a session in tasks, with connections from a [`run::Net`]. `pc`
 //!   has the one for the PC.
 
+pub mod aes;
 #[cfg(feature = "bench")]
 pub mod bench;
 mod cert;

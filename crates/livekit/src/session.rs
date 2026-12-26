@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use str0m::RtcError;
+use str0m::bwe::BweKind;
 use str0m::change::SdpPendingOffer;
 use str0m::config::{CryptoProvider, DtlsCert};
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 
+use crate::aes;
 use crate::cert::certificate;
 use crate::crypt::{Codec, Decryptor, Encryptor};
+use crate::h264;
 use crate::peer::{Peer, tracks_by_mid};
 use crate::proto::{
     AddTrack, Encryption, Join, Mute, Participant, Quality, Request, Response, SessionDescription,
@@ -28,6 +31,11 @@ pub enum Side {
     Send,
     Receive,
 }
+
+/// As much as our video may need, see [`Event::Bandwidth`].
+const BANDWIDTH: u64 = 800_000;
+/// So often we ask for a picture that stands for itself while others come instead.
+const ASK_EVERY: Duration = Duration::from_millis(500);
 
 const SIDES: [Side; 2] = [Side::Send, Side::Receive];
 
@@ -50,6 +58,8 @@ pub struct Track {
     pub muted: bool,
     /// The largest size of a video.
     pub size: (u32, u32),
+    /// Of a video, if the server says it and we know it.
+    pub codec: Option<Codec>,
 }
 
 /// A piece of what somebody sends, decrypted: a packet of sound or a picture.
@@ -101,6 +111,14 @@ pub enum Event {
     Frame(Frame),
     /// Somebody needs a picture that stands for itself in the video that we send.
     KeyFrameWanted,
+    /// So many bits per second get through to the server, for all that we send. Only
+    /// while we send a video.
+    Bandwidth(u32),
+    /// Somebody else begins to speak or stops.
+    Speaks {
+        identity: String,
+        on: bool,
+    },
     /// It is over.
     Ended(End),
 }
@@ -189,6 +207,10 @@ pub struct Session {
     /// The server's last offer and our answer to it.
     received: Option<[SessionDescription; 2]>,
     locals: Vec<Local>,
+    /// Our video can only go on with a picture that stands for itself, and when we asked
+    /// for it.
+    incoherent: bool,
+    asked: Option<Instant>,
     remotes: Vec<Remote>,
     /// The videos that the caller wants to see.
     watched: HashSet<String>,
@@ -203,7 +225,7 @@ impl Session {
     pub fn new(server: &str, token: &str, encrypted: bool, now: Instant) -> Self {
         Self {
             signal: Signal::new(server, token, now),
-            crypto: Arc::new(str0m_rust_crypto::default_provider()),
+            crypto: Arc::new(aes::provider()),
             cert: certificate(),
             encrypted,
             encryptor: Encryptor::new(),
@@ -218,6 +240,8 @@ impl Session {
             offer_again: false,
             received: None,
             locals: Vec::new(),
+            incoherent: true,
+            asked: None,
             remotes: Vec::new(),
             watched: HashSet::new(),
             incomplete: HashSet::new(),
@@ -335,6 +359,10 @@ impl Session {
         let data = match event {
             str0m::Event::MediaData(data) => data,
             str0m::Event::KeyframeRequest(_) => return self.event(Event::KeyFrameWanted),
+            str0m::Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                let bits = estimate.as_u64().try_into().unwrap_or(u32::MAX);
+                return self.event(Event::Bandwidth(bits));
+            }
             _ => return,
         };
         let codec = match data.params.spec().codec {
@@ -429,10 +457,28 @@ impl Session {
 
     /// Send a picture, as H.264 with 00 00 01 or 00 00 00 01 before each unit. The first
     /// one and those after [`Event::KeyFrameWanted`] have to stand for themselves and
-    /// bring their settings (SPS and PPS). Otherwise like `send_sound`.
+    /// bring their settings (SPS and PPS). Otherwise like `send_sound`. After one that was
+    /// dropped, so are all others until one stands for itself.
     pub fn send_picture(&mut self, frame: &[u8], time: Duration, now: Instant) {
+        if !self.can_send(Kind::Video) {
+            self.incoherent = true;
+            return;
+        }
+        if self.incoherent && !h264::is_key(frame) {
+            if self.asked.is_none_or(|at| now - at >= ASK_EVERY) {
+                self.asked = Some(now);
+                self.event(Event::KeyFrameWanted);
+            }
+            return;
+        }
+        (self.incoherent, self.asked) = (false, None);
         let time = MediaTime::from_90khz(time.as_micros() as u64 * 9 / 100);
         self.send(Codec::H264, frame, time, None, now);
+    }
+
+    /// A picture is left out because there is no time for it.
+    pub fn skip_picture(&mut self) {
+        self.incoherent = true;
     }
 
     /// Send an Opus packet that begins at this time, counted from any point. `level`: how
@@ -444,6 +490,12 @@ impl Session {
             Frequency::FORTY_EIGHT_KHZ,
         );
         self.send(Codec::Opus, packet, time, Some(level), now);
+    }
+
+    fn can_send(&self, kind: Kind) -> bool {
+        let local = self.locals.iter().find(|l| l.kind == kind);
+        let ready = local.is_some_and(|l| l.mid.is_some() && !l.muted);
+        ready && self.is_up(Side::Send) && (!self.encrypted || self.encryptor.has_key())
     }
 
     fn send(
@@ -530,6 +582,8 @@ impl Session {
         for gone in std::mem::take(&mut self.remotes) {
             self.event(Event::Gone { id: gone.track.id });
         }
+        self.incoherent = true;
+        self.look_for_bandwidth();
         self.event(Event::Connected);
         for local in &mut self.locals {
             (local.info, local.mid) = (None, None);
@@ -604,8 +658,25 @@ impl Session {
             }
             Response::TrackPublished(TrackPublished { cid, track }) => {
                 if let Some(local) = self.locals.iter_mut().find(|l| l.cid == cid) {
+                    // That can have changed since we asked.
+                    if let Some(track) = &track
+                        && track.muted != local.muted
+                    {
+                        let (sid, muted) = (track.sid.clone(), local.muted);
+                        self.signal.send(Request::Mute(Mute { sid, muted }));
+                    }
                     local.info = track;
                     self.negotiate(false, now);
+                }
+            }
+            Response::Speakers(changed) => {
+                for speaker in changed.speakers {
+                    let mut remotes = self.remotes.iter();
+                    if let Some(remote) = remotes.find(|r| r.participant == speaker.sid) {
+                        let identity = remote.track.identity.clone();
+                        let on = speaker.active;
+                        self.event(Event::Speaks { identity, on });
+                    }
                 }
             }
             Response::Mute(mute) => info!("LiveKit mutes {}: {}", mute.sid, mute.muted),
@@ -803,6 +874,19 @@ impl Session {
         // Before we have joined, this is lost and comes again then.
         self.signal.send(add_track(&local, self.encrypted));
         self.locals.push(local);
+        self.look_for_bandwidth();
+    }
+
+    /// As long as there is a video to send.
+    fn look_for_bandwidth(&mut self) {
+        let mut locals = self.locals.iter();
+        let wanted = match locals.any(|l| l.kind == Kind::Video && !l.muted) {
+            true => BANDWIDTH,
+            false => 0,
+        };
+        if let Some([send, _]) = &mut self.peers {
+            send.look_for_bandwidth(wanted);
+        }
     }
 
     /// The others are told that there is nothing to hear or to see.
@@ -815,6 +899,10 @@ impl Session {
         {
             let sid = info.sid.clone();
             self.signal.send(Request::Mute(Mute { sid, muted }));
+        }
+        if kind == Kind::Video {
+            self.incoherent = true;
+            self.look_for_bandwidth();
         }
     }
 
@@ -856,6 +944,11 @@ fn read_track(info: &TrackInfo, identity: &str) -> Option<Track> {
         ),
         muted: info.muted,
         size: (info.width, info.height),
+        codec: match &*info.mime.to_ascii_lowercase() {
+            "video/vp8" => Some(Codec::Vp8),
+            "video/h264" => Some(Codec::H264),
+            _ => None,
+        },
     })
 }
 

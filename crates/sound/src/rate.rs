@@ -47,7 +47,7 @@ impl ToVoice {
             let pairs = from.as_chunks::<4>().0.iter();
             for (s, f) in pairs.zip(self.filter.as_chunks::<4>().0) {
                 for i in 0..4 {
-                    sums[i] += s[i] * f[i];
+                    sums[i] = s[i].mul_add(f[i], sums[i]);
                 }
             }
             let sum: f32 = sums.iter().sum();
