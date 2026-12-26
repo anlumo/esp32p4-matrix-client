@@ -1,0 +1,280 @@
+# Matrix client for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7
+
+Firmware in Rust that turns this 7 inch display into a Matrix client: encrypted chats, and voice and
+video calls with people who use Element. The texts on the screen are in German.
+
+## What it does
+
+- **WiFi setup** on the screen. Without a stored login there is also a setup network with a web page
+  for a phone, for 5 minutes at a time. It is open and the page is plain HTTP, so somebody nearby
+  could read the WiFi password while you send it.
+- **Login** with user name and password.
+- **Chats** with and without end-to-end encryption: read, write, find people, accept invitations. A
+  text is stored when you press "Senden". If it could not be sent, it stays in the chat with the
+  buttons "Erneut senden" and "Löschen".
+- **Verification** by comparing pictures with another device, or with the recovery key.
+- **Key backup**: uses the one of your account, so that older messages become readable.
+- **Pictures** in chats: JPEG, PNG and WebP, small in the chat and large when touched.
+- **Voice and video calls** with Element Call (MatrixRTC through LiveKit), encrypted. The camera only
+  goes on after you chose it, and a red icon shows that it is on.
+- **Do not disturb** ("Nicht stören"), brightness, volumes of loudspeaker and microphone.
+
+It does not send pictures or files, play videos or voice messages, create group rooms, or make a sound
+for new messages. Accounts and their encryption are set up in Element. The old 1:1 calls of Matrix,
+without LiveKit, are not supported.
+
+## The board
+
+| Part | Used for |
+|---|---|
+| ESP32-P4, 32 MB flash, 32 MB PSRAM | everything except the radio |
+| ESP32-C6 | WiFi, with the ESP-Hosted firmware from the factory, which stays as it is |
+| Panel 720x1280 (ILI9881C), touch (GT9271) | the screens, in landscape |
+| Camera (OV5647), H.264 encoder and PPA of the chip | our video, scaling and turning of videos |
+| ES8311 with loudspeaker, ES7210 with microphones | sound of calls, ringing |
+
+Bluetooth and the JPEG decoder of the chip are not used.
+
+For calls, the homeserver needs:
+
+- LiveKit with lk-jwt-service, announced by MSC4143 or in `/.well-known/matrix/client` under
+  `org.matrix.msc4143.rtc_foci`.
+- UDP from the display to LiveKit. The firmware uses neither LiveKit's TCP port nor TURN.
+- Delayed events (MSC4140). Without them, others see the display in the call for up to 4 hours after
+  it lost its power.
+- Element Call in its mode `compatibility`, not `matrix_2_0` (sticky events, MSC4354).
+
+## Build and flash
+
+On Linux, with the packages that ESP-IDF needs, [rustup](https://rustup.rs), libclang and `fuser`. The
+scripts look for ESP-IDF in `~/esp/esp-idf-6.0.2`. `rust-toolchain.toml` selects the right nightly.
+
+```sh
+git clone -b v6.0.2 --recursive https://github.com/espressif/esp-idf ~/esp/esp-idf-6.0.2
+~/esp/esp-idf-6.0.2/install.sh esp32p4
+cargo install ldproxy
+# In the directory of the project; its path must not contain spaces:
+. ~/esp/esp-idf-6.0.2/export.sh
+cargo build --release    # always --release, debug builds are far too slow
+```
+
+`export.sh` is needed in every shell, because `IDF_PATH` in `.cargo/config.toml` only fits the author's
+computer. If libclang is not in `/usr/lib`, set `LIBCLANG_PATH`.
+
+**Copy the whole flash before you write to it the first time.** It is the only way back. Keep the copy
+private: it can contain WiFi passwords and keys. The tools only write to the board with the MAC address
+in `BOARD_MAC`; the default is that of the author's board. `PORT` changes the serial port.
+
+```sh
+esptool.py --chip esp32p4 --port /dev/ttyACM0 flash-id    # shows the MAC address, too
+esptool.py --chip esp32p4 --port /dev/ttyACM0 read-flash 0 0x2000000 backup.bin
+export BOARD_MAC=aa:bb:cc:dd:ee:ff
+tools/board.sh take 30 "first installation"
+tools/flash.sh
+```
+
+`tools/flash.sh` builds, checks name and size of the image, and writes the partition table and the app.
+It never writes the bootloader. The one from the factory stays, and looks for the partition table at
+0x9000 instead of 0x8000.
+
+`tools/board.sh` exists because several worktrees share one display. `take` reserves it, `status` says
+who has it, `release` puts the last normal build back and lets others in. Without a reservation the
+other tools refuse to work.
+
+| | Normal: `tools/flash.sh` | Test: `tools/flash.sh --features remote` |
+|---|---|---|
+| Login and keys are in | `store` | `store_test` |
+| TCP port 4211 | closed | open: touches, screenshots, camera, measurements |
+| May be installed from | the main checkout | every worktree |
+| Size, of 15360 KB | 14397 KB | 14672 KB |
+
+Never use the test build with a real account: everybody in the network can operate it and switch on the
+camera.
+
+After changing the version of an ESP-IDF component in `Cargo.toml`, run `touch sdkconfig.defaults`.
+Otherwise the old version is built.
+
+## Flash layout
+
+| Part (`partitions.csv`) | Offset | Size | Holds |
+|---|---|---|---|
+| bootloader | 0x2000 | | from the factory, never written |
+| partition table | 0x9000 | 4 KB | |
+| `nvs` | 0xA000 | 20 KB | WiFi login, brightness, volumes, do not disturb; for both builds |
+| `app` | 0x10000 | 15 MB | the firmware |
+| `store` | 0x1000000 | 8 MB | Matrix login, encryption keys, unsent texts |
+| `store_test` | 0x1800000 | 8 MB | the same for test builds |
+
+An update writes the partition table and `app`. It does not touch the others.
+
+## Going back
+
+**To the firmware that was on the board before: NOT TESTED. Nobody has done this yet.** It comes from
+comparing two copies of the whole flash of one board, one with the factory firmware and one with another
+display firmware. Both have the same bootloader and their partition table at 0x9000, and are empty from
+0x1000000 on. So it should be enough to write back 0x9000 to 0xFFFFFF, without the bootloader.
+
+1. Log out in the menu ("Abmelden"). This erases the login, the keys and the chats on the display.
+   Messages whose keys are on no other device and in no backup are lost.
+2. Write the old content from a copy **of the same board**. This replaces the app and the settings:
+
+```sh
+tail -c +36865 backup.bin | head -c 16740352 > old.bin
+esptool.py --chip esp32p4 --port /dev/ttyACM0 write-flash \
+    --flash-mode keep --flash-freq keep --flash-size keep 0x9000 old.bin
+```
+
+Step 2 does **not** erase `store` and `store_test`. Without step 1, login and keys stay readable in the
+flash. If you cannot log out, erase both parts, for good:
+
+```sh
+esptool.py --chip esp32p4 --port /dev/ttyACM0 erase-region 0x1000000 0x1000000
+```
+
+**To an older version of this firmware:** since commit `f0ae742` the store packs its values, and older
+versions cannot read them. Going back to one of those means a new login: log out first, then flash it.
+Not tested either.
+
+## How it works
+
+| Crate | Contents |
+|---|---|
+| `src/` | the firmware: drivers (`src/board/`), WiFi, HTTP, tasks |
+| `crates/core` | logic without hardware or network: store, picture decoders, do not disturb |
+| `crates/client` | Matrix client on `matrix-sdk-crypto` and `ruma`; HTTP and flash behind traits |
+| `crates/rtc` | who is in a call, ringing, exchange of the media keys |
+| `crates/livekit` | WebRTC connections to LiveKit, encryption of sound and video |
+| `crates/sound`, `crates/video` | echo canceller, Opus, jitter buffer, tones; VP8 decoder |
+| `crates/ui`, `crates/app` | screens in Slint; what connects them with client and calls |
+| `crates/sim` | the same screens on the PC, and tests through them |
+
+A call, from Matrix to loudspeaker and screen:
+
+```text
+homeserver <-- HTTPS --> client (sync) --> rtc: members, ringing, media keys
+                                            | address and token of LiveKit
+                                            v
+LiveKit <-- websocket, UDP --> livekit: WebRTC, encrypts and decrypts each frame
+                                 |            |                    ^
+                               Opus      VP8 320x180          Opus, H.264
+                                 v            v                    |
+               jitter buffer, Opus      VP8 decoder                +-- Opus <-- echo canceller
+                                 |            |                    |                  ^
+                                 v            v                    |             microphones
+                       loudspeaker      PPA: 960x540 on screen     +-- H.264 <-- PPA <-- camera
+```
+
+Tasks during a call (`src/tasks.rs`, `src/board/player.rs`, `src/board/video.rs`):
+
+| Priority | Core 0 | Core 1 |
+|---|---|---|
+| 18 | Opus | echo canceller, loudspeaker, microphones |
+| 10 | | WebRTC with encryption, UDP |
+| 5 to 6 | VP8 decoder | camera |
+| 1 | drawing | Matrix, websocket |
+
+When sound or the picture of the others comes too late, our own video goes down from 15 to 10 and 5
+pictures per second.
+
+**Keys.** The login, the keys of the device and the messages, and the key of the backup are in `store`,
+a log in raw flash (`crates/core/src/kv.rs`). After a power cut a change is there completely or not at
+all. The media keys of calls are only in memory.
+
+## Patched crates and components
+
+`vendor/` replaces published crates through `[patch.crates-io]`, which must be the same in `Cargo.toml`
+and `crates/Cargo.toml`.
+
+| Crate | Change | Reason |
+|---|---|---|
+| `eyeball` 0.8.8, `matrix-sdk-common` 0.21.0, `matrix-sdk-crypto` 0.21.0 | `AtomicU64` from `portable-atomic` | the processor has no 64-bit atomics |
+| `str0m-rust-crypto` 0.7.0 | without `rcgen`, makes no certificates | `crates/livekit/src/cert.rs` makes them |
+| `sonora-simd` 0.3.0 | loops with four numbers at a time and multiply-add | faster echo canceller |
+| `vp8-decoder` 0.1.3 | assembler for the vector unit (`vendor/vp8-decoder/src/pie.S`), aligned buffers, output for the PPA | 9 instead of 24 ms per picture |
+
+To update one, look at what was changed and do the same in the new version:
+
+```sh
+curl -sSL https://static.crates.io/crates/eyeball/eyeball-0.8.8.crate | tar xz -C /tmp
+diff -ru /tmp/eyeball-0.8.8 vendor/eyeball
+```
+
+Then run the tests and build the firmware, because a missing `AtomicU64` only shows there. If Cargo
+warns about an unused patch, the versions do not fit and it builds the original.
+
+The ESP-IDF components are unchanged, but pinned in `Cargo.toml`, because only these versions were tried
+with the firmware on the ESP32-C6: `esp_hosted` 2.11.7, `esp_wifi_remote` 1.3.1 (1.2.5 could restart
+the board) and `esp_h264` 1.5.2. `build.rs` wraps a function of ESP-IDF that lost memory with every
+thread; the reason is in `src/tasks.rs`.
+
+## Tests
+
+On the PC, with stable Rust and ffmpeg:
+
+```sh
+cd crates
+cargo test -q --workspace
+cargo run -p p4m-sim -- /tmp/screens    # every screen as a PNG
+```
+
+With the test server in Docker (Synapse, LiveKit, lk-jwt-service, Element Web). `HOST_IP` is an address
+of this computer, here Docker's own; without it, `up.sh` takes the one in the local network, which the
+display needs. `testserver/data` holds passwords and secrets and is not committed.
+
+```sh
+HOST_IP=172.17.0.1 testserver/up.sh     # see: ip -4 addr show docker0
+cd crates
+cargo test -q -p p4m-client --features pc --test synapse -- --ignored
+cargo test -q -p p4m-sim --test live --test trust -- --ignored
+# Against real Element Web, with Python, Playwright and its Chromium:
+cargo build -p p4m-client --features pc --example shell
+python ../testserver/test_verification.py
+```
+
+The other `testserver/test_*.py` cover calls, pictures, restarts and power cuts, and say at the top what
+they need. `test_board*.py` and `test_video.py` need the display with a test build. `tools/remote.py`
+operates it, `tools/console.py` records its console.
+
+## Known limits
+
+"Display": tested on the board with Element Web and the test server. "PC": only there.
+
+| Limit | Tested |
+|---|---|
+| WiFi only on 2.4 GHz; no Bluetooth headsets, because the ESP32-C6 only has Bluetooth LE, and its firmware no audio | not tried |
+| One video of somebody else at a time, of whoever speaks: 320x180, shown as 960x540 | display, up to three people |
+| Our video: 352x640, at most 15 pictures per second, about 10 on average in long calls | display, 2 x 10 minutes, test picture |
+| In long calls our video stands still in Element for about 1 s every 25 s; cause not known | display, same calls |
+| The first seconds of a call can have gaps in the sound | display |
+| Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
+| Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
+| GIFs only in rooms without encryption, where the server converts them | PC |
+
+**Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,
+the oldest keys that are in the key backup are deleted, down to 45 %, and loaded again when needed.
+Without a backup nothing is deleted: new keys are only in memory, and after a restart their messages are
+unreadable. The display says so once. Tested on the PC.
+
+**The flash is not encrypted.** Whoever has the board can read the login, the keys and the WiFi password.
+Logging out erases login and keys, but not the WiFi password.
+
+**Not tested:** Element X, the setup network with a phone, the real camera in a long call, and a power
+cut while the real flash is written (only simulated on the PC). PNG, WebP and pictures in rooms without
+encryption were only tested on the PC. TURN is not implemented. A person has
+tried voice calls on the display; they worked in both directions.
+
+## Licences
+
+**This project has no licence yet**, so nobody else may distribute it. Before you give the firmware to
+others, look at least at these. Nobody has made a complete list of the dependencies yet.
+
+- **Slint**: GPLv3, or a paid licence on embedded devices.
+- **`vp8-decoder`**: (MIT OR Apache-2.0) AND BSD-3-Clause. `vendor/vp8-decoder/NOTICE` has to go with
+  every firmware.
+- **`sonora`** with `sonora-simd`, and **`ropus`** (Opus): BSD-3-Clause, their notices have to go along,
+  too. See `vendor/sonora-simd/LICENSE`.
+- **`eyeball`**: MPL-2.0, the source of our changed copy has to be available.
+- **`matrix-sdk-common`, `matrix-sdk-crypto`**: Apache-2.0. **`str0m-rust-crypto`**: MIT OR Apache-2.0.
+- **Font**, made from Noto Sans and Noto Emoji: SIL Open Font License 1.1, `crates/ui/fonts/OFL.txt`.
+- **Sounds**: the tones are calculated (`crates/sound/src/tones.rs`). The two voices in
+  `crates/sound/speech` come from espeak-ng and are only in the test build.
