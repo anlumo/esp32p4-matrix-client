@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys::*;
 use log::{error, info};
-use p4m_app::calls::{Camera, Hearing, Picture, Player, Speaking};
+use p4m_app::calls::{Camera, Hearing, Late, Picture, Player, Speaking};
 use p4m_app::matrix::{Host, Matrix, Update};
 use p4m_client::api::Http;
 use p4m_core::kv::{Flash, Kv, StoreError};
@@ -74,8 +74,8 @@ impl Host for Board {
         videos::camera(self.events.clone(), send)
     }
 
-    fn is_late(&self) -> bool {
-        videos::is_late()
+    fn late(&self) -> Late {
+        videos::late()
     }
 
     fn plays(&self, codec: Codec) -> bool {

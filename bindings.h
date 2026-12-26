@@ -7,4 +7,4 @@
 #include "esp_cam_ctlr.h"
 #include "esp_cam_ctlr_csi.h"
 #include "esp_h264_enc_param_hw.h"
-#include "esp_h264_enc_single_hw.h"
+#include "h264_endless.h"

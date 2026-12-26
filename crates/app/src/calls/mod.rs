@@ -10,6 +10,7 @@ mod video;
 mod view;
 
 use p4m_core::channel::{Receiver, RecvTimeoutError, channel};
+use p4m_core::lock::LongLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use p4m_sound::tones::Tone;
 use ruma::{OwnedRoomId, RoomId};
 
 use crate::matrix::{Host, Update, error_text};
+pub use pace::Late;
 pub use sound::{Hearing, Speaking};
 use sound::{Input, Pipe};
 use video::Videos;
@@ -105,7 +107,7 @@ pub struct Calls {
     state: Mutex<State>,
     /// Held by a call until it has left: the next one uses the same state event and the
     /// same loudspeaker.
-    turn: Mutex<()>,
+    turn: LongLock<()>,
 }
 
 fn seen(client: &Client, room: &RoomId) -> Vec<Member> {
@@ -272,7 +274,7 @@ impl Calls {
         played: &Receiver<()>,
         camera_off: &Receiver<()>,
     ) {
-        let _turn = self.turn.lock().unwrap();
+        let _turn = self.turn.lock();
         if active.is_over() {
             return active.turn_down();
         }
@@ -640,7 +642,7 @@ impl Calls {
         self.stop_ringing(None);
         self.hang_up();
         for _ in 0..50 {
-            if self.turn.try_lock().is_ok() {
+            if self.turn.is_free() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));

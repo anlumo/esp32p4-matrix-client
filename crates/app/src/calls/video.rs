@@ -12,7 +12,7 @@ use p4m_livekit::crypt::Codec;
 use p4m_livekit::session::{Event, Kind as Media, Session, Track};
 use p4m_rtc::member::Member;
 
-use super::pace::Pace;
+use super::pace::{Late, Pace};
 use super::stage::Stage;
 use super::view::Shown;
 use super::{Active, Calls, seen};
@@ -27,6 +27,8 @@ const LEAST_BITS: u32 = 100_000;
 const SOUND_BITS: u32 = 60_000;
 /// Pictures that may wait for the encryption. When there are more, it cannot keep up.
 const WAITING: u32 = 3;
+/// So many of ours may be left out for that in 3 s without a consequence.
+const MAY_SKIP: u32 = 3;
 /// Who speaks is looked at so often.
 const LOOK: Duration = Duration::from_millis(500);
 
@@ -174,11 +176,14 @@ impl Active {
         self.with_session(move |session, _| show_camera(session, on));
     }
 
-    /// Whether something came too late since the last time.
-    fn is_late(&self, calls: &Calls) -> bool {
-        // Both have to forget what was.
-        let skipped = self.videos.skipped.swap(0, Ordering::Relaxed) > 0;
-        calls.host.is_late() || skipped
+    /// What came too late since the last time.
+    fn late(&self, calls: &Calls) -> Late {
+        let skipped = self.videos.skipped.swap(0, Ordering::Relaxed) > MAY_SKIP;
+        let late = calls.host.late();
+        Late {
+            pictures: late.pictures || skipped,
+            ..late
+        }
     }
 
     /// What the camera does with its pictures.
@@ -192,10 +197,9 @@ impl Active {
                 to.videos.skipped.fetch_add(1, Ordering::Relaxed);
                 return to.with_session(|session, _| session.skip_picture());
             }
-            waiting.fetch_add(1, Ordering::Relaxed);
-            let waiting = waiting.clone();
+            let place = Place::take(&waiting);
             to.with_session(move |session, now| {
-                waiting.fetch_sub(1, Ordering::Relaxed);
+                drop(place);
                 session.send_picture(&picture.data, picture.time, now);
             });
         })
@@ -229,6 +233,24 @@ impl Active {
     }
 }
 
+/// Of a picture that waits for the session. Without a connection nobody ever takes the
+/// picture, and its place has to become free then too: with all of them taken, nothing of
+/// our video was sent until the end of the call.
+struct Place(Arc<AtomicU32>);
+
+impl Place {
+    fn take(waiting: &Arc<AtomicU32>) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting.clone())
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Tell the others whether there is something to see.
 pub(super) fn show_camera(session: &mut Session, on: bool) {
     if on {
@@ -251,11 +273,11 @@ impl Calls {
                 // It is no longer wanted if it does not work.
                 camera = wanted && active.progress().camera_may_be_on();
                 // What happened before does not count, nor does the start.
-                active.is_late(self);
+                active.late(self);
                 pace = Pace::new(Instant::now());
                 continue;
             }
-            if camera && pace.step(Instant::now(), || active.is_late(self)) {
+            if camera && pace.step(Instant::now(), || active.late(self)) {
                 info!("call: {} pictures of ours per second", pace.rate());
                 if let Some(camera) = &*active.videos.camera.lock().unwrap() {
                     camera.set_rate(pace.rate());

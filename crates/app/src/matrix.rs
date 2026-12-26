@@ -52,9 +52,9 @@ pub trait Host: Send + Sync + 'static {
     /// Show the video of somebody else. `want_key_frame` asks for a picture that stands
     /// for itself.
     fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>>;
-    /// Whether sound or the video of somebody else came too late since the last time,
-    /// because there is not enough time for everything.
-    fn is_late(&self) -> bool;
+    /// What came too late since the last time because there is not enough time for
+    /// everything.
+    fn late(&self) -> calls::Late;
     /// Begin or stop to ring ([`p4m_sound::tones::Tone::Ring`]).
     fn ring(&self, on: bool);
     /// A decoder for JPEGs that is faster than the software.

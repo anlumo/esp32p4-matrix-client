@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{new_account, person, server, texts, Device};
 use http::{Request, Response};
-use p4m_app::calls::{self, Camera, Hearing, Player, Speaking};
+use p4m_app::calls::{self, Camera, Hearing, Late, Player, Speaking};
 use p4m_app::matrix::{Host, Matrix, Update};
 use p4m_app::ui::Ui;
 use p4m_client::api::Http;
@@ -81,8 +81,8 @@ impl Host for GateHost {
     fn player(&self, want_key_frame: Box<dyn FnMut() + Send>) -> Option<Box<dyn Player>> {
         self.0.player(want_key_frame)
     }
-    fn is_late(&self) -> bool {
-        self.0.is_late()
+    fn late(&self) -> Late {
+        self.0.late()
     }
     fn ring(&self, on: bool) {
         self.0.ring(on);

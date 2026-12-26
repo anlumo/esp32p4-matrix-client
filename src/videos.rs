@@ -2,12 +2,14 @@
 //! what Slint draws.
 
 use p4m_core::channel::Sender;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::sys::{esp_timer_get_time, ulTaskGetIdleRunTimeCounterForCore};
 use log::{error, info};
-use p4m_app::calls::{self, MOST_BITS, Picture};
+use p4m_app::calls::{self, Late, MOST_BITS, Picture};
 
 use crate::Event;
 use crate::board::audio;
@@ -99,21 +101,38 @@ impl calls::Camera for Camera {
     }
 }
 
-/// Whether there were gaps in the sound since the last time, or more than one picture in
-/// ten of somebody else was left out.
-pub fn is_late() -> bool {
+/// Per cent of the core that decodes and draws. Below that it has time left, and pictures
+/// were left out because the network brought several at once.
+const BUSY: i64 = 92;
+
+/// Gaps in the sound since the last time, and whether more than one picture in ten of
+/// somebody else was left out for lack of time.
+pub fn late() -> Late {
     static GAPS: AtomicU32 = AtomicU32::new(0);
     let (out, missed) = audio::gaps();
     let gaps = out.wrapping_add(missed);
-    let gap = GAPS.swap(gaps, Ordering::Relaxed) != gaps;
+    let gaps = gaps.wrapping_sub(GAPS.swap(gaps, Ordering::Relaxed));
     let left_out = player::LEFT_OUT.swap(0, Ordering::Relaxed);
     let shown = player::SHOWN.swap(0, Ordering::Relaxed);
-    if gap || left_out > 0 {
+    let busy = busy();
+    if gaps > 0 || left_out > 0 {
         info!(
-            "video: {shown} pictures for the screen, {left_out} left out, gap in the sound: {gap}"
+            "video: {shown} pictures for the screen, {left_out} left out, {gaps} gaps in the sound, core 0 at {busy} %"
         );
     }
-    gap || left_out * 9 > shown
+    Late {
+        gaps,
+        pictures: busy >= BUSY && left_out * 9 > shown,
+    }
+}
+
+/// Per cent of core 0 since the last call.
+fn busy() -> i64 {
+    static LAST: Mutex<(i64, u32)> = Mutex::new((0, 0));
+    let now = unsafe { (esp_timer_get_time(), ulTaskGetIdleRunTimeCounterForCore(0)) };
+    let last = core::mem::replace(&mut *LAST.lock().unwrap(), now);
+    let idle = i64::from(now.1.wrapping_sub(last.1));
+    100 - idle * 100 / (now.0 - last.0).max(1)
 }
 
 impl Drop for Camera {

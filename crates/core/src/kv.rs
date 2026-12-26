@@ -15,6 +15,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+use crate::lock::LongLock;
+
 pub const SECTOR: usize = 4096;
 const MAGIC: u32 = u32::from_le_bytes(*b"P4KV");
 /// Magic, generation, checksum of both.
@@ -75,7 +77,7 @@ impl Batch {
     }
 }
 
-pub struct Kv(Mutex<Inner>);
+pub struct Kv(LongLock<Inner>);
 
 struct Inner {
     flash: Box<dyn Flash>,
@@ -121,16 +123,16 @@ impl Kv {
             }
             None => inner.compact()?,
         }
-        Ok(Self(Mutex::new(inner)))
+        Ok(Self(LongLock::new(inner)))
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().entries.get(key).cloned()
+        self.0.lock().entries.get(key).cloned()
     }
 
     /// Entries whose key starts with `prefix`, in the order of their keys.
     pub fn scan(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.lock();
         inner
             .entries
             .range(prefix.to_string()..)
@@ -141,7 +143,7 @@ impl Kv {
 
     /// Look at these entries without copying them. The store is locked meanwhile.
     pub fn visit(&self, prefix: &str, mut look: impl FnMut(&str, &[u8])) {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.lock();
         let entries = inner.entries.range(prefix.to_string()..);
         for (key, value) in entries.take_while(|(key, _)| key.starts_with(prefix)) {
             look(key, value);
@@ -151,12 +153,12 @@ impl Kv {
     /// Store a batch. It is in the flash when this returns, except for what
     /// [`Batch::put_if_room`] says.
     pub fn write(&self, batch: Batch) -> Result<()> {
-        self.0.lock().unwrap().apply(batch)
+        self.0.lock().apply(batch)
     }
 
     /// Forget everything, and erase it: it contains secrets.
     pub fn wipe(&self) -> Result<()> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock();
         inner.entries.clear();
         inner.unsaved.clear();
         inner.live = 0;
@@ -182,14 +184,14 @@ impl Kv {
 
     /// Bytes used by the entries.
     pub fn used(&self) -> usize {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.lock();
         inner.entries.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
 
     /// How full the store is, in percent of what it can hold. Entries that are only put
     /// "if there is room" get up to [`Self::LIMIT`].
     pub fn percent(&self) -> usize {
-        let inner = self.0.lock().unwrap();
+        let inner = self.0.lock();
         inner.live * 100 / inner.half_size()
     }
 
@@ -199,12 +201,12 @@ impl Kv {
 
     /// How many entries are only in memory.
     pub fn unsaved(&self) -> usize {
-        self.0.lock().unwrap().unsaved.len()
+        self.0.lock().unsaved.len()
     }
 
     /// Write entries that are only in memory to the flash, now that there is room.
     pub fn save_rest(&self) -> Result<()> {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.0.lock();
         let keys: Vec<String> = inner.unsaved.iter().cloned().collect();
         for keys in keys.chunks(32) {
             let mut batch = Batch::default();

@@ -1,15 +1,17 @@
 //! The H.264 encoder in the chip: Constrained Baseline (profile 42C0), only I and P
 //! pictures, one slice per picture, Annex B. Every key frame starts with SPS and PPS. The
 //! level follows from size and rate: 3.0 for 352x640, 3.1 for 720x1280 at 30 per second.
+//!
+//! There is a key frame at the start, after an error and when somebody asks for it. They
+//! are so large (32 KB for the coloured bars) that a call needs up to 2 s to send one,
+//! and the picture stands still for the others until then. The original of the encoder
+//! makes one after 255 pictures at the latest, hence vendor/esp-h264-endless.
 
 use esp_idf_svc::sys::*;
 use log::error;
 
 use super::memory::DmaBuffer;
 
-/// Without a request there is a key frame after this many pictures, the most that the
-/// encoder can count.
-const KEY_FRAME_EVERY: u8 = 255;
 /// Best and worst quality (quantisation) the rate control may choose. It goes too far in
 /// both directions: with 20 as the best, the noise of a dim room gave pictures of 340 kbit,
 /// and hardly anything was left for the next 15. With 32 they stay below 75.
@@ -61,16 +63,15 @@ impl Encoder {
         unsafe {
             let mut config: esp_h264_enc_cfg_t = core::mem::zeroed();
             config.pic_type = esp_h264_raw_format_t_ESP_H264_RAW_FMT_O_UYY_E_VYY;
-            config.gop = KEY_FRAME_EVERY;
             config.fps = fps as u8;
             config.res.width = width as u16;
             config.res.height = height as u16;
             config.rc.bitrate = bits_per_second;
             config.rc.qp_min = *QUALITY.start();
             config.rc.qp_max = *QUALITY.end();
-            check(esp_h264_enc_hw_new(&config, &mut new.encoder), "encoder")?;
+            check(h264_endless_new(&config, &mut new.encoder), "encoder")?;
             check(
-                esp_h264_enc_hw_get_param_hd(new.encoder, &mut new.settings),
+                h264_endless_settings(new.encoder, &mut new.settings),
                 "encoder settings",
             )?;
             check(esp_h264_enc_open(new.encoder), "start of the encoder")?;

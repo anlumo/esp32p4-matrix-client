@@ -4,6 +4,7 @@
 pub mod channel;
 pub mod clock;
 pub mod kv;
+pub mod lock;
 pub mod picture;
 pub mod portal;
 pub mod quiet;

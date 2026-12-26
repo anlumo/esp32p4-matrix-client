@@ -17,6 +17,7 @@ use matrix_sdk_crypto::{
     TrustRequirement,
 };
 use p4m_core::kv::{Batch, Kv};
+use p4m_core::lock::LongLock;
 use ruma::api::client::config::set_global_account_data;
 use ruma::api::client::filter::{FilterDefinition, LazyLoadOptions};
 use ruma::api::client::keys::get_keys;
@@ -121,10 +122,10 @@ pub struct Client {
     /// repeated answer is welcome.
     first_timeout: Duration,
     /// One at a time: requests of the encryption, and encrypted messages.
-    outgoing: Mutex<()>,
-    pub(crate) sending: Mutex<()>,
+    outgoing: LongLock<()>,
+    pub(crate) sending: LongLock<()>,
     /// Set at the logout. Held while a sync is taken in.
-    closed: Mutex<bool>,
+    closed: LongLock<bool>,
     /// The same for a text that is stored, which must not wait for a sync.
     forgotten: AtomicBool,
     pub(crate) trust: TrustState,
@@ -242,7 +243,7 @@ impl Client {
     /// Erase the login and all keys. The client is of no use afterwards.
     pub fn forget(&self) -> Result<()> {
         // A sync in another task must not write its keys into the empty store.
-        let mut closed = self.closed.lock().unwrap();
+        let mut closed = self.closed.lock();
         *closed = true;
         self.forgotten.store(true, Ordering::SeqCst);
         self.kv.wipe().map_err(internal)
@@ -290,7 +291,7 @@ impl Client {
         // what counts in the end. For example, both call each other.
         request.use_state_after = true;
         let response = self.api.call_with_timeout(request, timeout + TIMEOUT)?;
-        let closed = self.closed.lock().unwrap();
+        let closed = self.closed.lock();
         if *closed {
             return Err(internal("logged out"));
         }
@@ -820,7 +821,7 @@ impl Client {
         kind: &str,
         content: &Raw<AnyMessageLikeEventContent>,
     ) -> Result<Raw<AnyMessageLikeEventContent>> {
-        let _sending = self.sending.lock().unwrap();
+        let _sending = self.sending.lock();
         let (users, settings) = self.recipients(id)?;
         self.open_sessions(&users)?;
         let users = || users.iter().map(Deref::deref);
@@ -903,7 +904,7 @@ impl Client {
     /// Send what the encryption wants to tell or ask the server: our keys, questions
     /// for the keys of others.
     pub(crate) fn send_outgoing(&self) -> Result<()> {
-        let _outgoing = self.outgoing.lock().unwrap();
+        let _outgoing = self.outgoing.lock();
         for request in self.block(self.machine.outgoing_requests())? {
             match self.send_request(&request) {
                 // Too many one-time keys on the server are no reason to stop

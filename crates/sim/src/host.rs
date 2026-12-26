@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use p4m_app::calls::{Camera, Hearing, Picture, Player, Speaking};
+use p4m_app::calls::{Camera, Hearing, Late, Picture, Player, Speaking};
 use p4m_app::matrix::{Host, Update};
 use p4m_client::api::Http;
 use p4m_livekit::crypt::Codec;
@@ -137,8 +137,12 @@ impl Host for PcHost {
         }))
     }
 
-    fn is_late(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
+    fn late(&self) -> Late {
+        let busy = self.busy.load(Ordering::Relaxed);
+        Late {
+            gaps: if busy { 100 } else { 0 },
+            pictures: busy,
+        }
     }
 
     fn plays(&self, _: Codec) -> bool {

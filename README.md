@@ -173,8 +173,8 @@ Tasks during a call (`src/tasks.rs`, `src/board/player.rs`, `src/board/video.rs`
 | 5 to 6 | VP8 decoder | camera |
 | 1 | drawing | Matrix, websocket |
 
-When sound or the picture of the others comes too late, our own video goes down from 15 to 10 and 5
-pictures per second.
+When the picture of the others comes too late because core 0 has no time left, our own video goes down
+from 15 to 10 pictures per second. Only gaps in the sound bring it down to 5.
 
 **Keys.** The login, the keys of the device and the messages, and the key of the backup are in `store`,
 a log in raw flash (`crates/core/src/kv.rs`). After a power cut a change is there completely or not at
@@ -202,7 +202,11 @@ diff -ru /tmp/eyeball-0.8.8 vendor/eyeball
 Then run the tests and build the firmware, because a missing `AtomicU64` only shows there. If Cargo
 warns about an unused patch, the versions do not fit and it builds the original.
 
-The ESP-IDF components are unchanged, but pinned in `Cargo.toml`, because only these versions were tried
+`vendor/esp-h264-endless` is one file of the ESP-IDF component `esp_h264` 1.5.2, changed so that the
+encoder makes key frames only on request, not after 255 pictures at the latest. It needs exactly this
+version of the component.
+
+The ESP-IDF components themselves are unchanged, but pinned in `Cargo.toml`, because only these versions were tried
 with the firmware on the ESP32-C6: `esp_hosted` 2.11.7, `esp_wifi_remote` 1.3.1 (1.2.5 could restart
 the board) and `esp_h264` 1.5.2. `build.rs` wraps a function of ESP-IDF that lost memory with every
 thread; the reason is in `src/tasks.rs`.
@@ -243,9 +247,8 @@ operates it, `tools/console.py` records its console.
 |---|---|
 | WiFi only on 2.4 GHz; no Bluetooth headsets, because the ESP32-C6 only has Bluetooth LE, and its firmware no audio | not tried |
 | One video of somebody else at a time, of whoever speaks: 320x180, shown as 960x540 | display, up to three people |
-| Our video: 352x640, at most 15 pictures per second, about 10 on average in long calls | display, 2 x 10 minutes, test picture |
-| In long calls our video stands still in Element for about 1 s every 25 s; cause not known | display, same calls |
-| The first seconds of a call can have gaps in the sound | display |
+| Our video: 352x640, at most 15 pictures per second, 14 on average in a long call | display, 10 minutes, test picture |
+| Our video can stand still for up to 2 s when somebody joins or asks for a key frame: with little bandwidth it takes that long to send | display, test picture |
 | Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
@@ -274,7 +277,7 @@ others, look at least at these. Nobody has made a complete list of the dependenc
 - **`sonora`** with `sonora-simd`, and **`ropus`** (Opus): BSD-3-Clause, their notices have to go along,
   too. See `vendor/sonora-simd/LICENSE`.
 - **`eyeball`**: MPL-2.0, the source of our changed copy has to be available.
-- **`matrix-sdk-common`, `matrix-sdk-crypto`**: Apache-2.0. **`str0m-rust-crypto`**: MIT OR Apache-2.0.
+- **`matrix-sdk-common`, `matrix-sdk-crypto`**, and `vendor/esp-h264-endless` from Espressif: Apache-2.0. **`str0m-rust-crypto`**: MIT OR Apache-2.0.
 - **Font**, made from Noto Sans and Noto Emoji: SIL Open Font License 1.1, `crates/ui/fonts/OFL.txt`.
 - **Sounds**: the tones are calculated (`crates/sound/src/tones.rs`). The two voices in
   `crates/sound/speech` come from espeak-ng and are only in the test build.
