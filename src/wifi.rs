@@ -19,7 +19,7 @@ use esp_idf_svc::sys::*;
 use esp_idf_svc::wifi::EspWifi;
 use log::{error, info, warn};
 use p4m_core::portal::Status as PortalStatus;
-use p4m_core::wifi::{FailReason, JoinGuard, REASON_TIMEOUT, backoff_ms};
+use p4m_core::wifi::{FailReason, JoinGuard, Network, REASON_TIMEOUT, backoff_ms};
 
 use crate::Event;
 use crate::board::check;
@@ -46,13 +46,6 @@ pub enum Command {
     /// Be without a network for this long.
     #[cfg(feature = "remote")]
     Interrupt(Duration),
-}
-
-#[derive(Debug, Clone)]
-pub struct Network {
-    pub ssid: String,
-    pub rssi: i32,
-    pub secure: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +430,7 @@ impl Task {
     }
 
     fn after_scan(&mut self, networks: Vec<Network>) {
+        portal::set_networks(networks.clone());
         self.report(WifiEvent::Networks(networks));
         if self.settings.wifi().is_none() {
             self.start_setup_ap();

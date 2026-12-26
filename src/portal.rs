@@ -7,19 +7,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
-use p4m_core::portal::{Status, answer, is_complete};
+use p4m_core::portal::{Content, Status, answer, is_complete};
+use p4m_core::wifi::Network;
 
 use crate::settings::WifiLogin;
 use crate::wifi::{Command, Wifi, setup_used};
 
-static STATUS: Mutex<Status> = Mutex::new(Status::Waiting);
+static CONTENT: Mutex<Content> = Mutex::new(Content {
+    status: Status::Waiting,
+    networks: Vec::new(),
+    last: String::new(),
+});
 /// Counts starts and stops; a server ends when the number is no longer its own.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 const MAX_REQUEST: usize = 16 * 1024;
 
 pub fn set_status(status: Status) {
-    *STATUS.lock().unwrap() = status;
+    CONTENT.lock().unwrap().status = status;
+}
+
+/// The strongest first.
+pub fn set_networks(networks: Vec<Network>) {
+    CONTENT.lock().unwrap().networks = networks;
 }
 
 pub fn start(wifi: Wifi) {
@@ -75,12 +85,13 @@ fn handle(mut stream: TcpStream, wifi: &Wifi) -> std::io::Result<()> {
         request.extend_from_slice(&buffer[..n]);
     }
     setup_used();
-    let status = STATUS.lock().unwrap().clone();
-    let (response, join) = answer(&request, &status);
+    let content = CONTENT.lock().unwrap().clone();
+    let (response, join) = answer(&request, &content);
     if let Some(join) = join {
         info!("setup page: join {}", join.ssid);
         // The page shows this until the WiFi task reports.
         set_status(Status::Connecting(join.ssid.clone()));
+        CONTENT.lock().unwrap().last = join.ssid.clone();
         wifi.send(Command::Join(WifiLogin {
             ssid: join.ssid,
             password: join.password,
