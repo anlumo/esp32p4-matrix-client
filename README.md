@@ -6,7 +6,7 @@ video calls with people who use Element. The texts on the screen are in German.
 ## What it does
 
 - **WiFi setup** on the screen. Without a stored login there is also a setup network with a web page
-  for a phone, for 5 minutes at a time. It is open and the page is plain HTTP, so somebody nearby
+  for a phone, until 5 minutes after its last use. It is open and the page is plain HTTP, so somebody nearby
   could read the WiFi password while you send it.
 - **Login** with user name and password.
 - **Chats** with and without end-to-end encryption: read, write, find people, accept invitations. A
