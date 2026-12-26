@@ -47,6 +47,7 @@ pub fn camera(
     let preview = Preview {
         size: OWN_SIZE,
         position: OWN,
+        spot: false,
         show: Box::new(move |picture| {
             let _ = screen.send(Event::Preview(Some(picture)));
         }),

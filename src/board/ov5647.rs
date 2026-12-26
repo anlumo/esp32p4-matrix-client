@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use esp_idf_svc::sys::*;
 use log::{error, info};
+use p4m_core::exposure::{Exposure, STEP};
 
 use super::I2cDevice;
 
@@ -58,6 +59,7 @@ pub const FPS: u32 = 30;
 pub const LEAST_FPS: u32 = 5;
 /// Independent of the rate.
 const LINES_PER_SECOND: u32 = 1639 * FPS;
+const _: () = assert!(STEP == LINES_PER_SECOND / 100);
 pub const LANES: u8 = 2;
 /// Megabits per second and lane.
 pub const LANE_RATE: i32 = 442;
@@ -190,11 +192,35 @@ impl Sensor {
         self.write(STANDBY, 0)
     }
 
-    /// What the automatics chose, for the log.
-    pub fn state(&self) -> Result<String, EspError> {
+    /// What the automatics chose, or the last [`Sensor::expose`].
+    pub fn exposure(&self) -> Result<Exposure, EspError> {
         let get = |register| self.read(register).map(u32::from);
-        let lines = (get(0x3500)? << 16 | get(0x3501)? << 8 | get(0x3502)?) >> 4;
-        let gain = get(0x350A)? << 8 | get(0x350B)?;
+        Ok(Exposure {
+            lines: (get(0x3500)? << 16 | get(0x3501)? << 8 | get(0x3502)?) >> 4,
+            gain: get(0x350A)? << 8 | get(0x350B)?,
+        })
+    }
+
+    /// From now on this instead of the automatics. The picture after the next one is the
+    /// first that has it.
+    pub fn expose(&self, exposure: Exposure) -> Result<(), EspError> {
+        let Exposure { lines, gain } = exposure;
+        self.write(0x3503, 0x03)?;
+        for (register, value) in [
+            (0x3500, lines >> 12),
+            (0x3501, lines >> 4 & 0xFF),
+            (0x3502, lines << 4 & 0xFF),
+            (0x350A, gain >> 8),
+            (0x350B, gain & 0xFF),
+        ] {
+            self.write(register, value as u8)?;
+        }
+        Ok(())
+    }
+
+    /// For the log.
+    pub fn state(&self) -> Result<String, EspError> {
+        let Exposure { lines, gain } = self.exposure()?;
         Ok(format!(
             "exposure {lines} lines, gain {:.1}",
             gain as f32 / 16.0

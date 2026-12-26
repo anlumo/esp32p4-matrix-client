@@ -7,6 +7,8 @@ use log::error;
 const LINE: usize = 128;
 /// `ESP_CACHE_MSYNC_FLAG_DIR_C2M`; the bindings do not have it.
 const CACHE_TO_MEMORY: i32 = 1 << 2;
+/// `ESP_CACHE_MSYNC_FLAG_DIR_M2C`
+const MEMORY_TO_CACHE: i32 = 1 << 3;
 
 /// Memory in the PSRAM that shares no cache line with anything else.
 pub struct DmaBuffer {
@@ -44,6 +46,13 @@ impl DmaBuffer {
     /// To be called after changes by the CPU, before the hardware reads or writes.
     pub fn write_back(&self) {
         write_back(self);
+    }
+
+    /// To be called after the hardware has written, before the CPU reads. Otherwise parts
+    /// can be from the last time.
+    pub fn forget_cached(&self) {
+        let rc = unsafe { esp_cache_msync(self.start.cast(), self.len, MEMORY_TO_CACHE) };
+        let _ = super::check(rc, "read the memory again");
     }
 }
 

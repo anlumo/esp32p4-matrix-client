@@ -32,6 +32,7 @@ p4m-video = { path = "crates/video" }
 eyeball = { path = "vendor/eyeball" }
 matrix-sdk-common = { path = "vendor/matrix-sdk-common" }
 matrix-sdk-crypto = { path = "vendor/matrix-sdk-crypto" }
+quircs = { path = "vendor/quircs" }
 sonora-simd = { path = "vendor/sonora-simd" }
 str0m-rust-crypto = { path = "vendor/str0m-rust-crypto" }
 vp8-decoder = { path = "vendor/vp8-decoder" }
