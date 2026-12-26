@@ -12,6 +12,8 @@ use p4m_ui::slint::ComponentHandle;
 use p4m_ui::{Backlight, Wifi as WifiPage, WifiStep};
 
 use crate::Event;
+use crate::board::audio::Silence;
+use crate::board::clock::{FULL, SLOW, set_clock};
 use crate::board::display::set_backlight;
 use crate::board::{check, touch};
 use crate::screen::Screen;
@@ -79,6 +81,7 @@ fn watch(events: &Sender<Event>) -> Result<(), EspError> {
 pub struct Sleeper {
     asleep: bool,
     wifi: Wifi,
+    silence: Option<Silence>,
 }
 
 impl Sleeper {
@@ -86,6 +89,7 @@ impl Sleeper {
         Self {
             asleep: false,
             wifi,
+            silence: None,
         }
     }
 
@@ -117,10 +121,13 @@ impl Sleeper {
         touch::pause(true);
         set_backlight(0);
         screen.display.sleep();
+        self.silence = Silence::begin();
         self.wifi.send(Command::SavePower(true));
+        set_clock(SLOW);
     }
 
     fn wake_up(&mut self, screen: &mut Screen) {
+        set_clock(FULL);
         self.wifi.send(Command::SavePower(false));
         let start = Instant::now();
         if let Err(e) = screen.display.wake() {
@@ -129,10 +136,12 @@ impl Sleeper {
             unsafe { esp_restart() };
         }
         let panel = start.elapsed();
+        self.silence = None;
+        let audio = start.elapsed();
         screen.redraw();
         let drawn = start.elapsed();
         screen.display.switch_on();
-        info!("panel {panel:?}, drawn {drawn:?}");
+        info!("panel {panel:?}, audio {audio:?}, drawn {drawn:?}");
         set_backlight(screen.app.global::<Backlight>().get_percent() as u32);
         touch::pause(false);
     }

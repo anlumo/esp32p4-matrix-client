@@ -3,7 +3,7 @@
 
 use p4m_core::channel::{RecvTimeoutError, channel};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use esp_idf_svc::hal::cpu::Core;
@@ -63,6 +63,8 @@ pub struct Audio {
     input: Channel,
     speaker: Mutex<Chip>,
     microphones: Mutex<Chip>,
+    speaker_percent: AtomicU32,
+    microphone_percent: AtomicU32,
     muted: AtomicBool,
     /// Whoever plays something holds this: a call, ringing or a short tone.
     playing: Mutex<()>,
@@ -107,6 +109,8 @@ pub fn start(speaker: u32, microphone: u32) -> Result<(), EspError> {
         input,
         speaker: Mutex::new(Chip(I2cDevice::new(SPEAKER_ADDRESS)?)),
         microphones: Mutex::new(Chip(I2cDevice::new(MICROPHONES_ADDRESS)?)),
+        speaker_percent: Default::default(),
+        microphone_percent: Default::default(),
         muted: AtomicBool::new(false),
         playing: Mutex::new(()),
     };
@@ -266,8 +270,83 @@ fn set_up_microphones(chip: &Chip) -> Result<(), EspError> {
     chip.set_all(&[(0x12, 0x00), (0x40, 0x43), (0x00, 0x71), (0x00, 0x41)])
 }
 
+fn suspend_speaker(chip: &Chip) -> Result<(), EspError> {
+    chip.set_all(&[
+        (0x32, 0x00),
+        (0x17, 0x00),
+        (0x0E, 0xFF),
+        (0x12, 0x02),
+        (0x14, 0x00),
+        (0x0D, 0xFA),
+        (0x15, 0x00),
+        (0x02, 0x10),
+        (0x00, 0x00),
+        (0x00, 0x1F),
+        (0x01, 0x30),
+        (0x01, 0x00),
+        (0x45, 0x00),
+        (0x0D, 0xFC),
+        (0x02, 0x00),
+    ])
+}
+
+fn suspend_microphones(chip: &Chip) -> Result<(), EspError> {
+    chip.set_all(&[
+        (0x47, 0xFF),
+        (0x48, 0xFF),
+        (0x49, 0xFF),
+        (0x4A, 0xFF),
+        (0x4B, 0xFF),
+        (0x4C, 0xFF),
+        (0x40, 0xC0),
+        (0x01, 0x7F),
+        (0x06, 0x07),
+    ])
+}
+
+/// Both chips and their clock are off as long as this exists. Whoever wants to play
+/// something waits.
+pub struct Silence {
+    audio: &'static Audio,
+    _playing: MutexGuard<'static, ()>,
+}
+
+impl Silence {
+    /// Waits for the end of what is played. `None` without audio.
+    pub fn begin() -> Option<Self> {
+        let audio = audio()?;
+        let playing = audio.playing.lock().unwrap();
+        // Errors are in the log. At the end everything is set up again.
+        let _ = suspend_speaker(&audio.speaker.lock().unwrap())
+            .and(suspend_microphones(&audio.microphones.lock().unwrap()))
+            .inspect_err(|e| error!("audio off: {e}"));
+        let _ = check(
+            unsafe { i2s_channel_disable(audio.output.0) },
+            "I2S output off",
+        );
+        Some(Self {
+            audio,
+            _playing: playing,
+        })
+    }
+}
+
+impl Drop for Silence {
+    fn drop(&mut self) {
+        let audio = self.audio;
+        // The chips need the clock before they are set up.
+        let _ = check(unsafe { i2s_channel_enable(audio.output.0) }, "I2S output");
+        let _ = set_up_speaker(&audio.speaker.lock().unwrap())
+            .and(set_up_microphones(&audio.microphones.lock().unwrap()))
+            .inspect_err(|e| error!("audio on: {e}"));
+        audio.set_speaker(audio.speaker_percent.load(Ordering::Relaxed));
+        audio.set_microphone(audio.microphone_percent.load(Ordering::Relaxed));
+    }
+}
+
 impl Audio {
     pub fn set_speaker(&self, percent: u32) {
+        self.speaker_percent.store(percent, Ordering::Relaxed);
         let chip = self.speaker.lock().unwrap();
         if let Err(e) = chip.set(0x32, volume::speaker_register(percent)) {
             error!("volume of the speaker: {e}");
@@ -275,6 +354,7 @@ impl Audio {
     }
 
     pub fn set_microphone(&self, percent: u32) {
+        self.microphone_percent.store(percent, Ordering::Relaxed);
         let gain = volume::microphone_gain(percent);
         self.muted.store(gain.is_none(), Ordering::Relaxed);
         let chip = self.microphones.lock().unwrap();
