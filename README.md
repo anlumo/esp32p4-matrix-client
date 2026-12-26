@@ -191,6 +191,7 @@ and `crates/Cargo.toml`.
 |---|---|---|
 | `eyeball` 0.8.8, `matrix-sdk-common` 0.21.0, `matrix-sdk-crypto` 0.21.0 | `AtomicU64` from `portable-atomic` | the processor has no 64-bit atomics |
 | `str0m-rust-crypto` 0.7.0 | without `rcgen`, makes no certificates | `crates/livekit/src/cert.rs` makes them |
+| `quircs` 0.10.3 | does not look for the fourth corner of a code any more | that could take more than a minute; `crates/core/src/qr.rs` does it, also for codes out of focus |
 | `sonora-simd` 0.3.0 | loops with four numbers at a time and multiply-add | faster echo canceller |
 | `vp8-decoder` 0.1.3 | assembler for the vector unit (`vendor/vp8-decoder/src/pie.S`), aligned buffers, output for the PPA | 9 instead of 24 ms per picture |
 
@@ -254,7 +255,7 @@ operates it, `tools/console.py` records its console.
 | Not shown: files over 6 MB, in a call over 2 MB without a smaller version | PC; display: one JPEG of 5.2 MB |
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
-| QR codes need 10 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels | display: made-up pictures, not yet with a phone |
+| QR codes need 11 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels. The focus is fixed: the blur may be 1.5 squares wide | display: one code of a phone, read 0.7 s after it was in view; blur: PC |
 | No QR codes of networks where everybody has a user name | PC |
 
 **Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,

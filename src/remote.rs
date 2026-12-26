@@ -35,16 +35,16 @@ use esp_idf_svc::sys::EspError;
 use log::{info, warn};
 
 use p4m_app::matrix::Matrix;
-use p4m_core::wifi_code::Reader;
+use p4m_core::qr::Reader;
 
 use crate::Event;
-use crate::board::camera::{Camera, FPS, Frame, Mode};
+use crate::board::camera::{Camera, EXPOSURE_AFTER, FPS, Frame, Mode};
 use crate::board::h264::Packet;
 use crate::board::load::Load;
 use crate::board::memory::DmaBuffer;
 use crate::board::ppa::{self, Ppa};
 use crate::board::video::{Control, Encoding, Preview, Video};
-use crate::codes::READER;
+use crate::codes::{READER, copy_grey};
 
 pub fn start_console(events: Sender<Event>) {
     std::thread::Builder::new()
@@ -190,6 +190,7 @@ fn camera(line: &str, stream: &TcpStream, events: &Sender<Event>) -> std::io::Re
     let running = VIDEO.lock().unwrap().clone();
     match (what, numbers.as_slice()) {
         ("photo", &[width]) if running.is_none() => photo(stream, mode(width))?,
+        ("grey", []) if running.is_none() => grey(stream)?,
         ("pictures", &[width, count @ 1..=20]) if running.is_none() => {
             pictures(stream, mode(width), count)?
         }
@@ -250,11 +251,36 @@ fn photo(mut stream: &TcpStream, mode: Mode) -> std::io::Result<()> {
     let (camera, frame) = settled(mode)?;
     let state = camera.state();
     info!("camera: {state}");
+    frame.pixels().forget_cached();
     let pixels = frame.pixels()[..mode.bytes()].to_vec();
     drop(frame);
     drop(camera);
     writeln!(stream, "{} {} {state}", mode.width(), mode.height())?;
     stream.write_all(&pixels)
+}
+
+/// What the reader of QR codes gets: the brightness of all pixels, first with the
+/// automatics of the camera, then with the exposure for the middle.
+fn grey(mut stream: &TcpStream) -> std::io::Result<()> {
+    let mode = Mode::Large;
+    let (camera, mut frame) = settled(mode)?;
+    let mut grey = Vec::with_capacity(mode.width() * mode.height());
+    let mut send = |frame: &Frame, how: String| {
+        copy_grey(frame, &mut grey);
+        let (width, height, state) = (mode.width(), mode.height(), camera.state());
+        writeln!(stream, "{width} {height} {how}, {state}")?;
+        stream.write_all(&grey)
+    };
+    send(&frame, "automatic".into())?;
+    let mut steps = 0;
+    while steps < 20 && camera.expose_for_the_middle(&frame).unwrap_or(false) {
+        steps += 1;
+        for _ in 0..EXPOSURE_AFTER {
+            let next = camera.next(Duration::from_secs(1));
+            frame = next.ok_or_else(|| std::io::Error::other("no picture"))?;
+        }
+    }
+    send(&frame, format!("for the middle after {steps} steps"))
 }
 
 fn pictures(mut stream: &TcpStream, mode: Mode, count: usize) -> std::io::Result<()> {
@@ -356,6 +382,7 @@ fn video(
         Preview {
             size: preview,
             position: (x, y),
+            spot: false,
             show: Box::new(move |picture| {
                 let _ = events.send(Event::Preview(Some(picture)));
             }),

@@ -11,7 +11,7 @@ use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::*;
 use log::{error, info, warn};
 
-use super::camera::{Camera, FPS, Frame, LEAST_FPS, Mode};
+use super::camera::{Camera, EXPOSURE_AFTER, FPS, Frame, LEAST_FPS, Mode};
 use super::h264::{Encoder, Packet};
 use super::memory::DmaBuffer;
 use super::ppa::{self, Picture, Ppa};
@@ -30,6 +30,8 @@ pub struct Preview {
     pub size: usize,
     /// Top left corner on the screen.
     pub position: (usize, usize),
+    /// The middle of the picture decides how bright it is, not all of it.
+    pub spot: bool,
     pub show: Box<dyn FnMut(Picture) + Send>,
 }
 
@@ -137,6 +139,8 @@ struct Pipeline {
     /// The last one is the upright picture for the encoder.
     encoding: Option<(Encoding, Encoder, DmaBuffer)>,
     last_preview: Instant,
+    /// Pictures since the last look at the exposure.
+    exposed: u8,
     rate: Rate,
     stats: Stats,
 }
@@ -160,6 +164,7 @@ impl Pipeline {
             preview,
             encoding,
             last_preview: Instant::now(),
+            exposed: 0,
             rate: Rate::new(fps),
             stats: Stats::default(),
             camera: Camera::start(mode, fps)?,
@@ -177,6 +182,14 @@ impl Pipeline {
                 continue;
             };
             self.stats.pictures += 1;
+            if self.preview.as_ref().is_some_and(|preview| preview.spot) {
+                self.exposed += 1;
+                if self.exposed == EXPOSURE_AFTER {
+                    self.exposed = 0;
+                    // An error is in the log already, and it is tried again.
+                    let _ = self.camera.expose_for_the_middle(&frame);
+                }
+            }
             // An error is in the log already, and the next picture is a key frame then.
             let _ = self.encode(&frame, control);
             // The PPA would draw it while it should already turn the next one.

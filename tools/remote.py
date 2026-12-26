@@ -20,6 +20,8 @@
   remote.py <ip> camera <command>      `bitrate <kbit/s>`, `rate <fps>` or `key`, while a
                                        video runs
   remote.py <ip> code <file.png>       QR codes in a picture, read as those of the camera
+  remote.py <ip> grey <name>           what the reader of QR codes gets: <name>-automatic.pgm with the
+                                       exposure for all of the picture, <name>-middle.pgm for its middle
   remote.py <ip> decode <core> <file.ivf>...
                                        how long VP8 takes, and whether the pictures are
                                        those of ffmpeg
@@ -142,6 +144,15 @@ class Board:
         picture = Image.open(path).convert("L")
         print(self.ask("code %d %d" % picture.size, picture.tobytes()))
 
+    def grey(self, name):
+        self.send("camera grey")
+        for exposure in ("automatic", "middle"):
+            width, height, state = self.line().split(" ", 2)
+            pixels = self.receive(int(width) * int(height))
+            with open(f"{name}-{exposure}.pgm", "wb") as out:
+                out.write(f"P5 {width} {height} 255\n".encode() + pixels)
+            print(state.strip())
+
     def ppa(self):
         print(self.ask("video ppa"))
 
@@ -225,7 +236,7 @@ if __name__ == "__main__":
         board.send(f"{what} {args[0]}")
     elif what == "camera":
         board.send("camera " + " ".join(args))
-    elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play", "code"):
+    elif what in ("shot", "type", "photo", "pictures", "video", "ppa", "decode", "play", "code", "grey"):
         getattr(board, what)(*args)
     else:
         getattr(board, what)(*map(int, args))
