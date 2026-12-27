@@ -3,6 +3,12 @@
 Firmware in Rust that turns this 7 inch display into a Matrix client: encrypted chats, and voice and
 video calls with people who use Element. The texts on the screen are in German.
 
+| Chat | Call |
+|---|---|
+| ![A chat with the list of rooms](docs/chat.png) | ![A call with three people](docs/call.png) |
+
+The pictures come from the simulator and show made-up people.
+
 ## What it does
 
 - **WiFi setup** on the screen: pick a network and type the password, or hold up the QR code with which
@@ -20,11 +26,11 @@ video calls with people who use Element. The texts on the screen are in German.
 - **Voice and video calls** with Element Call (MatrixRTC through LiveKit), encrypted. The camera only
   goes on after you chose it, and a red icon shows that it is on.
 - **Do not disturb** ("Nicht stören"), brightness, volumes of loudspeaker and microphone.
-- **Sleep**: a short press of the button "BOOT" next to the USB sockets switches the display off, another
-  one on again, as does a touch, which then presses nothing on the screen. A message or a call from
-  somebody else wakes it, but not with "Nicht stören", and not from a muted room. In a call the button
-  does nothing. After 5 minutes without a touch or a call it
-  sleeps by itself; the menu has other times ("Ruhezustand"), and "Nie" for never.
+- **Sleep**: after 5 minutes without a touch or a call the display goes dark. The menu has other times
+  ("Ruhezustand"), and "Nie" for never. A short press of the button "BOOT" next to the USB sockets does it
+  at once, but not in a call.
+- **Waking up**: a touch, which then presses nothing on the screen, the button again, or a message or a
+  call from somebody else. With "Nicht stören" or from a muted room these two do not wake it.
 
 It does not send pictures or files, play videos or voice messages, create group rooms, or make a sound
 for new messages. Accounts and their encryption are set up in Element. The old 1:1 calls of Matrix,
@@ -93,7 +99,7 @@ other tools refuse to work.
 | Login and keys are in | `store` | `store_test` |
 | TCP port 4211 | closed | open: touches, screenshots, camera, measurements |
 | May be installed from | the main checkout | every worktree |
-| Size, of 15360 KB | 14397 KB | 14672 KB |
+| Size, of 15360 KB | 14541 KB | 14844 KB |
 
 Never use the test build with a real account: everybody in the network can operate it and switch on the
 camera.
@@ -107,7 +113,7 @@ Otherwise the old version is built.
 |---|---|---|---|
 | bootloader | 0x2000 | | from the factory, never written |
 | partition table | 0x9000 | 4 KB | |
-| `nvs` | 0xA000 | 20 KB | WiFi login, brightness, volumes, do not disturb; for both builds |
+| `nvs` | 0xA000 | 20 KB | WiFi login, brightness, volumes, do not disturb, time until the sleep; for both builds |
 | `app` | 0x10000 | 15 MB | the firmware |
 | `store` | 0x1000000 | 8 MB | Matrix login, encryption keys, unsent texts |
 | `store_test` | 0x1800000 | 8 MB | the same for test builds |
@@ -190,11 +196,13 @@ all. The media keys of calls are only in memory.
 **Sleep.** What decides about it is in `crates/core/src/sleep.rs`, what it does in `src/sleep.rs` and
 `src/nap.rs`. The time until it sleeps by itself starts again with whatever could wake it, and while a
 call, the camera for QR codes or the setup network is on, it does not run (`keeps_awake` in
-`src/setup.rs`). Panel and codecs are off, and the WiFi saves power (`MAX_MODEM`). The
-touch controller goes on and pulls GPIO33 low when there is a finger; that and the button end a nap at
-once. The ESP32-P4 stands still (light sleep) for 2 s at a time, then looks for packets for at least 150 ms, longer
-when there are any. The request for news stays open at the server all the time, so a message is there
-after the next look. A question every 3 s instead kept the processor busy five times as long.
+`src/setup.rs`). Panel and codecs are off, and the WiFi saves power (`MAX_MODEM`).
+
+The ESP32-P4 stands still (light sleep) for 2 s at a time, then looks for packets for at least 150 ms,
+longer when there are any. The request for news stays open at the server all the time, so a message is
+there after the next look. A question every 3 s instead kept the processor busy five times as long. The
+button and the touch controller end such a nap at once. The controller goes on and pulls GPIO33 low when
+there is a finger; Waveshare's own software says that this pin is not connected, but it is.
 
 | | Awake, nothing to do | Asleep |
 |---|---|---|
@@ -232,9 +240,9 @@ warns about an unused patch, the versions do not fit and it builds the original.
 encoder makes key frames only on request, not after 255 pictures at the latest. It needs exactly this
 version of the component.
 
-The ESP-IDF components themselves are unchanged, but pinned in `Cargo.toml`, because only these versions were tried
-with the firmware on the ESP32-C6: `esp_hosted` 2.11.7, `esp_wifi_remote` 1.3.1 (1.2.5 could restart
-the board) and `esp_h264` 1.5.2. `build.rs` wraps a function of ESP-IDF that lost memory with every
+The ESP-IDF components themselves are unchanged, but pinned in `Cargo.toml`, because only these versions
+were tried with the firmware on the ESP32-C6: `esp_hosted` 2.11.7, `esp_wifi_remote` 1.3.1 (1.2.5 could
+restart the board) and `esp_h264` 1.5.2. `build.rs` wraps a function of ESP-IDF that lost memory with every
 thread; the reason is in `src/tasks.rs`.
 
 ## Tests
@@ -244,7 +252,7 @@ On the PC, with stable Rust and ffmpeg:
 ```sh
 cd crates
 cargo test -q --workspace
-cargo run -p p4m-sim -- /tmp/screens    # every screen as a PNG
+cargo run -p p4m-sim -- /tmp/screens    # the screens for WiFi, chats and calls as PNGs
 ```
 
 With the test server in Docker (Synapse, LiveKit, lk-jwt-service, Element Web). `HOST_IP` is an address
@@ -255,7 +263,7 @@ display needs. `testserver/data` holds passwords and secrets and is not committe
 HOST_IP=172.17.0.1 testserver/up.sh     # see: ip -4 addr show docker0
 cd crates
 cargo test -q -p p4m-client --features pc --test synapse -- --ignored
-cargo test -q -p p4m-sim --test live --test trust -- --ignored
+cargo test -q -p p4m-sim -- --ignored
 # Against real Element Web, with Python, Playwright and its Chromium:
 cargo build -p p4m-client --features pc --example shell
 python ../testserver/test_verification.py
@@ -279,7 +287,7 @@ operates it, `tools/console.py` records its console.
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
 | QR codes need 11 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels. The focus is fixed: the blur may be 1.5 squares wide | display: one code of a phone, read 0.7 s after it was in view; blur: PC |
-| Asleep, a message or a call comes up to some seconds later: 1.4 s for a message (at most 3.1), 2.9 s for a call from the click in Element (at most 4.6); 20 times each, and once after 2 hours | display |
+| Asleep, a message or a call comes up to some seconds later: 1.4 s for a message (at most 3.1), 2.9 s for a call from the click in Element (at most 4.6); 20 times each, and once after 2 hours. It has not been watched for a whole night | display |
 | No QR codes of networks where everybody has a user name | PC |
 
 **Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,
@@ -292,22 +300,32 @@ Logging out erases login and keys, but not the WiFi password.
 
 **Not tested:** Element X, the real camera in a long call, and a power
 cut while the real flash is written (only simulated on the PC). PNG, WebP and pictures in rooms without
-encryption were only tested on the PC. TURN is not implemented. A person has
-tried voice and video calls on the display, and the setup network with a phone.
+encryption were only tested on the PC. TURN is not implemented.
+
+**Tried by a person on the display:** voice and video calls, the setup network with a phone, the sleep, and
+waking up by touch. The rest of what is marked "display" was done by programs.
 
 ## Licences
 
-**This project has no licence yet**, so nobody else may distribute it. Before you give the firmware to
-others, look at least at these. Nobody has made a complete list of the dependencies yet.
+Copyright (C) 2026 Andreas Monitzer. This program is free software under the GNU Affero General Public
+License, version 3 only: see `LICENSE`. It comes without any warranty.
 
-- **Slint**: GPLv3, or a paid licence on embedded devices.
+Whoever gives the firmware to others has to offer them its whole source under that licence. These parts
+have their own, which allow that. Their notices have to go along; nobody has made a complete list of them
+yet, `cargo metadata` names the licence of each crate.
+
+- **Slint**: used under the GPLv3 (version 3 only), which allows to combine it with the AGPLv3 (section 13
+  of both). Its other licences do not fit here.
 - **`vp8-decoder`**: (MIT OR Apache-2.0) AND BSD-3-Clause. `vendor/vp8-decoder/NOTICE` has to go with
   every firmware.
 - **`sonora`** with `sonora-simd`, and **`ropus`** (Opus): BSD-3-Clause, their notices have to go along,
   too. See `vendor/sonora-simd/LICENSE`.
 - **`quircs`** (QR codes): MIT.
 - **`eyeball`**: MPL-2.0, the source of our changed copy has to be available.
-- **`matrix-sdk-common`, `matrix-sdk-crypto`**, and `vendor/esp-h264-endless` from Espressif: Apache-2.0. **`str0m-rust-crypto`**: MIT OR Apache-2.0.
+- **`matrix-sdk-common`, `matrix-sdk-crypto`**, and `vendor/esp-h264-endless` from Espressif: Apache-2.0.
+- **`str0m-rust-crypto`**: MIT OR Apache-2.0.
+- **Setup of the panel** (`src/board/panel_init.rs`), from Waveshare's board package, and **ESP-IDF** with
+  its components: Apache-2.0. The precompiled libraries in `esp_h264` are not in the firmware.
 - **Font**, made from Noto Sans and Noto Emoji: SIL Open Font License 1.1, `crates/ui/fonts/OFL.txt`.
 - **Sounds**: the tones are calculated (`crates/sound/src/tones.rs`). The two voices in
   `crates/sound/speech` come from espeak-ng and are only in the test build.
