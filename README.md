@@ -20,6 +20,9 @@ video calls with people who use Element. The texts on the screen are in German.
 - **Voice and video calls** with Element Call (MatrixRTC through LiveKit), encrypted. The camera only
   goes on after you chose it, and a red icon shows that it is on.
 - **Do not disturb** ("Nicht stören"), brightness, volumes of loudspeaker and microphone.
+- **Sleep**: a short press of the button "BOOT" next to the USB sockets switches the display off, another
+  one on again. A message or a call from somebody else wakes it, but not with "Nicht stören", and not
+  from a muted room. In a call the button does nothing.
 
 It does not send pictures or files, play videos or voice messages, create group rooms, or make a sound
 for new messages. Accounts and their encryption are set up in Element. The old 1:1 calls of Matrix,
@@ -182,6 +185,21 @@ from 15 to 10 pictures per second. Only gaps in the sound bring it down to 5.
 a log in raw flash (`crates/core/src/kv.rs`). After a power cut a change is there completely or not at
 all. The media keys of calls are only in memory.
 
+**Sleep.** What decides about it is in `crates/core/src/sleep.rs`, what it does in `src/sleep.rs` and
+`src/nap.rs`. Panel and codecs are off, nobody asks the touch, and the WiFi saves power (`MAX_MODEM`). The
+ESP32-P4 stands still (light sleep) for 2 s at a time, then looks for packets for at least 150 ms, longer
+when there are any. The request for news stays open at the server all the time, so a message is there
+after the next look. A question every 3 s instead kept the processor busy five times as long.
+
+| | Awake, nothing to do | Asleep |
+|---|---|---|
+| Clock | 400 MHz | 100 MHz, and stopped for 71 % of the time |
+| WiFi | always on | the radio sleeps between beacons |
+| Load of the cores, measured without naps | 1 % and 0 % | 1 % and 2 % |
+
+Nobody has measured the current; the board has no part for that. The voltage at the connector for the
+battery is in `call power` of the test build.
+
 ## Patched crates and components
 
 `vendor/` replaces published crates through `[patch.crates-io]`, which must be the same in `Cargo.toml`
@@ -256,6 +274,7 @@ operates it, `tools/console.py` records its console.
 | Not shown: pictures over 50 megapixels, WebP over 1.5 | PC |
 | GIFs only in rooms without encryption, where the server converts them | PC |
 | QR codes need 11 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels. The focus is fixed: the blur may be 1.5 squares wide | display: one code of a phone, read 0.7 s after it was in view; blur: PC |
+| Asleep, a message or a call comes up to some seconds later: 1.4 s for a message (at most 3.1), 2.9 s for a call from the click in Element (at most 4.6); 20 times each, and once after 2 hours | display |
 | No QR codes of networks where everybody has a user name | PC |
 
 **Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,
