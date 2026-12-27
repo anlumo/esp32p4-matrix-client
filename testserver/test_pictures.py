@@ -84,7 +84,7 @@ class App:
 
     def rows(self):
         lines = [line.split("|") for line in self.ask("rows") if line.startswith("row|")]
-        names = ("text", "picture", "state", "size", "colors", "hint")
+        names = ("text", "picture", "state", "size", "colors", "hint", "note")
         return [dict(zip(names, line[1:])) for line in lines]
 
     def viewer(self):

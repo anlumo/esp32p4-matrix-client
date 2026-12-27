@@ -20,6 +20,9 @@ The pictures come from the simulator and show made-up people.
 - **Chats** with and without end-to-end encryption: read, write, find people, accept invitations. A
   text is stored when you press "Senden". If it could not be sent, it stays in the chat with the
   buttons "Erneut senden" and "Löschen".
+- **Edit and delete** your own messages, also those from your other devices: touch the message. A picture
+  can be deleted; hold it, because a short touch shows it large. Deleting asks first, and is for
+  everybody in the chat.
 - **Verification** by comparing pictures with another device, or with the recovery key.
 - **Key backup**: uses the one of your account, so that older messages become readable.
 - **Pictures** in chats: JPEG, PNG and WebP, small in the chat and large when touched.
@@ -269,9 +272,9 @@ cargo build -p p4m-client --features pc --example shell
 python ../testserver/test_verification.py
 ```
 
-The other `testserver/test_*.py` cover calls, pictures, restarts and power cuts, and say at the top what
-they need. `test_board*.py` and `test_video.py` need the display with a test build. `tools/remote.py`
-operates it, `tools/console.py` records its console.
+The other `testserver/test_*.py` cover calls, pictures, edited and deleted messages, restarts and power
+cuts, and say at the top what they need. `test_board*.py` and `test_video.py` need the display with a
+test build. `tools/remote.py` operates it, `tools/console.py` records its console.
 
 ## Known limits
 
@@ -289,6 +292,9 @@ operates it, `tools/console.py` records its console.
 | QR codes need 11 MB of free memory, and their squares 3 to 4 of the camera's 1280x720 pixels. The focus is fixed: the blur may be 1.5 squares wide | display: one code of a phone, read 0.7 s after it was in view; blur: PC |
 | Asleep, a message or a call comes up to some seconds later: 1.4 s for a message (at most 3.1), 2.9 s for a call from the click in Element (at most 4.6); 20 times each, and once after 2 hours. It has not been watched for a whole night | display |
 | No QR codes of networks where everybody has a user name | PC |
+| An edited text is not stored before the server has it: if the power goes first, the old one stays. Without network the display keeps it and offers to send it again | PC |
+| Bold letters, links and the like get lost when a message from another device is edited here | PC, with Element Web |
+| A deleted message takes its edits along, which contain the text, too. Element counts each of them as a removed message | PC, with Element Web |
 
 **Full store.** Message keys get at most 75 % of the space, so login and sending go on. From 60 % on,
 the oldest keys that are in the key backup are deleted, down to 45 %, and loaded again when needed.

@@ -37,6 +37,10 @@ export component PictureBox inherits Rectangle {
     in property <ChatPicture> entry;
     // It is in view, but not loaded.
     callback seen();
+    // Whether a long touch means something else than a short one.
+    in property <bool> can-hold;
+    callback held();
+    property <bool> was-held;
     // Large enough to touch, and for the hint.
     width: max(entry.width * 1px, entry.state == PictureState.failed ? 280px : 56px);
     height: max(entry.height * 1px, entry.state == PictureState.failed ? 110px : 56px);
@@ -71,7 +75,17 @@ export component PictureBox inherits Rectangle {
         font-size: Theme.small;
         color: Theme.muted;
     }
-    TouchArea { clicked => { Viewer.open(entry.key); } }
+    Timer {
+        interval: 500ms;
+        running: root.can-hold && touch.pressed && !root.was-held;
+        triggered => { root.was-held = true; root.held(); }
+    }
+    touch := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { root.was-held = false; }
+        }
+        clicked => { if (!root.was-held) { Viewer.open(entry.key); } }
+    }
 }
 
 export component PictureView inherits Rectangle {

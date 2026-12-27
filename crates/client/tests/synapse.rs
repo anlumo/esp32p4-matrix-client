@@ -4,6 +4,7 @@
 //!   cargo test -p p4m-client --features pc --test synapse -- --ignored
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -229,6 +230,185 @@ fn an_encrypted_room_works_and_survives_a_restart() {
     ben.logout().unwrap();
     assert!(Client::restore(http(), store(&flash)).unwrap().is_none());
     anna.logout().unwrap();
+}
+
+/// The room as the server hands it out now, newest first.
+fn events(client: &Client, id: &RoomId) -> Vec<serde_json::Value> {
+    let mut request =
+        ruma::api::client::message::get_message_events::v3::Request::backward(id.to_owned());
+    request.limit = 50_u32.into();
+    let events = client.api().call(request).unwrap().chunk;
+    let events = events.iter().map(|e| e.json().get());
+    events.map(|e| serde_json::from_str(e).unwrap()).collect()
+}
+
+fn id_of(client: &Client, room: &RoomId, text: &str) -> String {
+    let id = client.with_room(room, |r| {
+        let mut messages = r.messages().iter();
+        let found = messages.find(|m| m.body == Body::Text(text.into()));
+        found.map(|m| m.id.clone())
+    });
+    id.flatten().unwrap()
+}
+
+fn edit(client: &Client, room: &RoomId, id: &str, text: &str) {
+    let edit = client.prepare_edit(room, id, text).unwrap();
+    client.deliver_edit(room, &edit).unwrap();
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn our_messages_can_be_edited_and_deleted() {
+    let (anna, _) = login("anna");
+    let (ben, flash) = login("ben");
+    // Another device of Ben.
+    let (phone, _) = login("ben");
+    let mut rooms = Vec::new();
+    for encrypted in [false, true] {
+        let id = room(&anna, &ben, encrypted);
+        rooms.push(id.clone());
+        sync_until(&phone, "room", |c| c.with_room(&id, |_| ()).is_some());
+        for text in ["eins", "zwo", "drei"] {
+            ben.send_text(&id, text).unwrap();
+        }
+        for client in [&anna, &ben, &phone] {
+            sync_until_texts(client, &id, &["eins", "zwo", "drei"]);
+        }
+        let changed = id_of(&ben, &id, "zwo");
+
+        // --- Editing ---
+        assert!(anna.prepare_edit(&id, &changed, "gemein").is_none());
+        edit(&ben, &id, &changed, "zwei");
+        assert_eq!(texts(&ben, &id), ["eins", "zwei", "drei"]);
+        edit(&ben, &id, &changed, "zwei\nund mehr");
+        for client in [&anna, &ben, &phone] {
+            sync_until_texts(client, &id, &["eins", "zwei\nund mehr", "drei"]);
+            let message = |r: &p4m_client::room::Room| r.messages()[1].clone();
+            let message = client.with_room(&id, message).unwrap();
+            assert_eq!((message.edited, &message.change), (true, &None));
+        }
+        // The message of another device.
+        edit(&phone, &id, &id_of(&phone, &id, "drei"), "dreizehn");
+        for client in [&anna, &ben] {
+            sync_until_texts(client, &id, &["eins", "zwei\nund mehr", "dreizehn"]);
+        }
+
+        // --- Deleting: the text is in the message and in its edits ---
+        let stored = events(&anna, &id);
+        let edits = |events: &[serde_json::Value]| {
+            let targets = events.iter();
+            let targets = targets.map(|e| &e["content"]["m.relates_to"]["event_id"]);
+            targets.filter(|id| **id == *changed).count()
+        };
+        assert_eq!(edits(&stored), 2);
+        assert!(anna.prepare_deletion(&id, &changed).is_none());
+        let transaction = ben.prepare_deletion(&id, &changed).unwrap();
+        ben.deliver_deletion(&id, &changed, &transaction).unwrap();
+        assert_eq!(texts(&ben, &id), ["eins", "dreizehn"]);
+        for client in [&anna, &ben, &phone] {
+            sync_until_texts(client, &id, &["eins", "dreizehn"]);
+        }
+        let stored = events(&anna, &id);
+        assert_eq!(edits(&stored), 0, "{stored:#?}");
+        let message = stored.iter().find(|e| e["event_id"] == *changed).unwrap();
+        assert_eq!(message["content"], serde_json::json!({}));
+    }
+
+    // --- After a restart they do not come back ---
+    drop(ben);
+    let ben = Client::restore(http(), store(&flash)).unwrap().unwrap();
+    for id in rooms {
+        sync_until(&ben, "room", |c| c.with_room(&id, |_| ()).is_some());
+        while ben.load_older(&id).unwrap() {}
+        assert_eq!(texts(&ben, &id), ["eins", "dreizehn"]);
+    }
+    for client in [anna, ben, phone] {
+        client.logout().unwrap();
+    }
+}
+
+/// Lets the first deletion through and then only every second one.
+struct Limited(Arc<dyn Http>, AtomicUsize);
+
+impl Http for Limited {
+    fn send(
+        &self,
+        request: http::Request<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<http::Response<Vec<u8>>, String> {
+        let redacts = request.uri().path().contains("/redact/");
+        if redacts && self.1.fetch_add(1, Ordering::SeqCst) % 2 == 1 {
+            let body = r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "", "retry_after_ms": 100}"#;
+            let answer = http::Response::builder().status(429).body(body.into());
+            return Ok(answer.unwrap());
+        }
+        self.0.send(request, timeout)
+    }
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn old_texts_are_deleted_although_the_server_is_slow() {
+    let user = new_account("limited");
+    let network = Arc::new(Limited(http(), Default::default()));
+    let kv = store(&MemoryFlash::new(8 << 20));
+    let ben = Client::login(network.clone(), kv, &server(), &user, &user, "p4m test").unwrap();
+    ben.sync(NO_WAIT).unwrap();
+    let (anna, _) = login("anna");
+    let id = room(&anna, &ben, false);
+    ben.send_text(&id, "eins").unwrap();
+    sync_until_texts(&ben, &id, &["eins"]);
+    let message = id_of(&ben, &id, "eins");
+    for text in ["zwei", "drei", "vier"] {
+        edit(&ben, &id, &message, text);
+    }
+    let transaction = ben.prepare_deletion(&id, &message).unwrap();
+    ben.deliver_deletion(&id, &message, &transaction).unwrap();
+    // One message and three edits, each of those refused once.
+    assert_eq!(network.1.load(Ordering::SeqCst), 7);
+    let stored = format!("{:?}", events(&anna, &id));
+    for text in ["eins", "zwei", "drei", "vier"] {
+        assert!(!stored.contains(text), "{text} is left: {stored}");
+    }
+    anna.logout().unwrap();
+    ben.logout().unwrap();
+}
+
+#[test]
+#[ignore = "needs testserver/up.sh"]
+fn a_change_that_the_server_refuses_is_not_lost() {
+    let (anna, _) = login("anna");
+    let (ben, _) = login("ben");
+    let id = room(&anna, &ben, false);
+    ben.send_text(&id, "alt").unwrap();
+    sync_until_texts(&ben, &id, &["alt"]);
+    let message = id_of(&ben, &id, "alt");
+    let edit = ben.prepare_edit(&id, &message, "neu").unwrap();
+    let kick = ruma::api::client::membership::kick_user::v3::Request::new(
+        id.clone(),
+        ben.user().to_owned(),
+    );
+    anna.api().call(kick).unwrap();
+    assert!(matches!(
+        ben.deliver_edit(&id, &edit),
+        Err(Error::Server(_))
+    ));
+    let shown = |c: &Client| c.with_room(&id, |r| r.messages()[0].shown().clone());
+    assert_eq!(shown(&ben), Some(Body::Text("neu".into())));
+    assert_eq!(texts(&ben, &id), ["alt"]);
+    assert_eq!(ben.retry_edit(&id, &edit.transaction), Some(edit.clone()));
+    assert!(ben.deliver_edit(&id, &edit).is_err());
+    assert!(ben.drop_edit(&id, &edit.transaction));
+    assert_eq!(shown(&ben), Some(Body::Text("alt".into())));
+
+    let transaction = ben.prepare_deletion(&id, &message).unwrap();
+    let result = ben.deliver_deletion(&id, &message, &transaction);
+    assert!(matches!(result, Err(Error::Server(_))));
+    assert_eq!(texts(&ben, &id), ["alt"]);
+    // It can be tried again.
+    assert!(ben.prepare_deletion(&id, &message).is_some());
+    anna.logout().unwrap();
+    ben.logout().unwrap();
 }
 
 /// Right after a restart Synapse repeats its answer to the first sync of the last

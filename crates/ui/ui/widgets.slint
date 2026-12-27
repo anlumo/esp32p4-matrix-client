@@ -198,6 +198,70 @@ export component Field inherits Rectangle {
     }
 }
 
+// A longer text to edit, with its line breaks. It grows with the text up to a limit, and
+// a touch puts the cursor there.
+export component TextBox inherits Rectangle {
+    in property <length> highest;
+    in-out property <string> text <=> input.text;
+    out property <bool> has-focus: input.has-focus;
+    // Of the font size below.
+    property <length> line: 27px;
+    callback accepted();
+    public function take-focus() {
+        input.focus();
+        input.set-selection-offsets(100000, 100000);
+    }
+    public function drop-focus() { input.clear-focus(); }
+
+    height: clamp(input.preferred-height + 24px, 60px, highest);
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: 2px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+
+    margin := TouchArea {
+        clicked => {
+            input.focus();
+            // Before the first letter: a finger hardly hits the narrow place in the text.
+            if (self.mouse-x < flick.x && self.mouse-y < flick.y + flick.content-y + root.line) {
+                input.set-selection-offsets(0, 0);
+            }
+        }
+    }
+    flick := Flickable {
+        x: 16px;
+        y: 8px;
+        width: parent.width - 32px;
+        height: parent.height - 16px;
+        content-width: self.width;
+        content-height: input.height;
+        input := TextInput {
+            width: parent.width;
+            height: max(self.preferred-height, flick.height);
+            single-line: false;
+            wrap: word-wrap;
+            font-size: Theme.body;
+            color: Theme.text;
+            text-cursor-width: 2px;
+            vertical-alignment: center;
+            key-pressed(event) => {
+                if (event.text == Key.Return) {
+                    root.accepted();
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+            cursor-position-changed(at) => {
+                if (at.y + flick.content-y < 0px) {
+                    flick.content-y = min(0px, -at.y);
+                } else if (at.y + root.line + flick.content-y > flick.height) {
+                    flick.content-y = min(0px, flick.height - at.y - root.line);
+                }
+            }
+        }
+    }
+}
+
 // Can be touched and dragged anywhere along its width.
 export component Slider inherits Rectangle {
     in property <float> minimum: 0;

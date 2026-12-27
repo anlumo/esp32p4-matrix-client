@@ -125,6 +125,24 @@ impl Sim {
         self.update();
     }
 
+    /// Put the finger down and leave it there.
+    pub fn press(&mut self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        self.window
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        self.update();
+    }
+
+    pub fn release(&mut self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        self.window
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        self.window.dispatch_event(WindowEvent::PointerExited);
+        self.update();
+    }
+
     /// Put the finger down, move it in steps and lift it.
     pub fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
         let button = PointerEventButton::Left;

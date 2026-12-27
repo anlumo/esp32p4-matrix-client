@@ -53,7 +53,15 @@ fn chats(sim: &Sim) {
         text: format!("Nachricht {i}").into(),
         ..Default::default()
     };
-    let messages: Vec<_> = (0..20).map(message).collect();
+    let mut messages: Vec<_> = (0..20).map(message).collect();
+    messages.push(MessageRow {
+        id: "$own".into(),
+        editable: true,
+        text: "Bis morgen".into(),
+        own: true,
+        ..Default::default()
+    });
+    chat.on_text_of(|_| "Bis morgen".into());
     chat.set_loaded(true);
     chat.set_rooms(ModelRc::new(VecModel::from(vec![room])));
     chat.set_messages(ModelRc::new(VecModel::from(messages)));
@@ -110,6 +118,27 @@ fn all_is_as_before(sim: &mut Sim) {
     assert!(sim.area(messages) == before, "another place");
 }
 
+fn editing_goes_on(sim: &mut Sim, failed: &mut Vec<String>) {
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let to = saved.clone();
+    sim.app.global::<Chat>().on_save(move |_, text| {
+        to.borrow_mut().push(text);
+        true
+    });
+    // To the end of the conversation, and "Bearbeiten" of the last message.
+    sim.drag((700.0, 500.0), (700.0, 200.0));
+    run(sim, 1500);
+    sim.tap(1200.0, 600.0);
+    run(sim, 100);
+    sim.tap(1006.0, 586.0);
+    sim.type_text(" um");
+    cover(sim, "editing a message", failed);
+    sim.tap(COMPOSER.0, COMPOSER.1);
+    sim.type_text(" acht");
+    sim.accept();
+    assert_eq!(saved.take(), ["Bis morgen um acht"]);
+}
+
 /// One test, because there can only be one simulator in a process.
 #[test]
 fn nothing_below_a_call_is_drawn() {
@@ -128,6 +157,8 @@ fn nothing_below_a_call_is_drawn() {
     cover(&mut sim, "the keyboard", &mut failed);
     sim.shoot("covered-2-after-the-call");
     all_is_as_before(&mut sim);
+
+    editing_goes_on(&mut sim, &mut failed);
 
     sim.app.global::<Chat>().set_loaded(false);
     cover(&mut sim, "chats that load", &mut failed);
