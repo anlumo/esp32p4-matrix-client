@@ -39,6 +39,8 @@ pub struct Sim {
     window: Rc<MinimalSoftwareWindow>,
     pixels: Vec<Rgb565Pixel>,
     dir: PathBuf,
+    /// Width and height of what each picture changed, until somebody empties it.
+    pub drawn: Vec<(u32, u32)>,
 }
 
 impl Sim {
@@ -57,6 +59,7 @@ impl Sim {
             window,
             pixels: vec![Rgb565Pixel(0); W * H],
             dir: dir.into(),
+            drawn: Vec::new(),
         }
     }
 
@@ -70,7 +73,9 @@ impl Sim {
     pub fn update(&mut self) {
         p4m_ui::slint::platform::update_timers_and_animations();
         self.window.draw_if_needed(|renderer| {
-            renderer.render(&mut self.pixels, W);
+            let region = renderer.render(&mut self.pixels, W);
+            let size = region.bounding_box_size();
+            self.drawn.push((size.width, size.height));
         });
     }
 
