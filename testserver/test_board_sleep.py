@@ -4,6 +4,9 @@
 tools/console.py records its console into <log> meanwhile.
 
   test_board_sleep.py <ip> <log> press [count]     to sleep and back, the same picture after
+  test_board_sleep.py <ip> <log> touch [count]     a touch wakes it and presses nothing. There
+                                                   is no finger, but the controller really
+                                                   reports, see src/board/touch.rs
   test_board_sleep.py <ip> <log> pin [ms ...]      the PC pulls the pin of the button through
                                                    the serial port, awake and asleep
   test_board_sleep.py <ip> <log> wake [count]      how long a message and a call need
@@ -72,6 +75,8 @@ def main():
     SHOTS.mkdir(parents=True, exist_ok=True)
     if what == "press":
         return press(display, log, number or 20)
+    if what == "touch":
+        return touch(display, log, number or 10)
     if what == "pin":
         return pin(display, log, [int(ms) for ms in sys.argv[4:]] or [15, 60, 100, 300, 1000, 3000])
     if what == "load":
@@ -128,8 +133,6 @@ def press(display, log, count):
         down.append(button(display, log, ASLEEP))
         time.sleep(0.5 if i % 2 else 3)
         if i == 0:
-            # A touch does nothing.
-            display.tap((640, 360))
             display.board.shot(dark)
         up.append(button(display, log, AWAKE))
         time.sleep(1)
@@ -139,6 +142,34 @@ def press(display, log, count):
             before.write_bytes(after.read_bytes())
     print("asleep after", summary(down))
     print("first picture after", summary(up))
+    print(display.call("gaps"))
+
+
+def touch(display, log, count):
+    before, after = (SHOTS / f"board-touch-{n}.png" for n in ("before", "after"))
+    display.board.shot(before)
+    pictures, naps = [], 0
+    for i in range(count):
+        button(display, log, ASLEEP)
+        since = len(log.lines)
+        # The button for the menu, at different moments of a nap.
+        time.sleep(1 + i * 0.37 % 2)
+        display.board.send("finger 360 38")
+        _, line = log.wait(AWAKE, since)
+        lines = [line for _, line in log.lines[since:]]
+        assert any("a touch ends the sleep" in x for x in lines), lines
+        naps += any("ended early" in x for x in lines)
+        pictures.append(milliseconds(line))
+        time.sleep(1)
+        display.board.shot(after)
+        assert before.read_bytes() == after.read_bytes(), f"round {i}: look at {after}"
+    print("first picture after", summary(pictures))
+    print(f"{naps} of {count} in the middle of a nap")
+    # Awake, the same is a tap: it opens the menu.
+    display.board.send("finger 360 38")
+    time.sleep(6)
+    display.board.shot(after)
+    assert before.read_bytes() != after.read_bytes(), "not a tap"
     print(display.call("gaps"))
 
 
@@ -202,6 +233,8 @@ def call(anna, display, log, chat):
     # Element needs a second or two before it calls.
     rang = anna.js(RANG, chat) / 1000
     assert display.phase().startswith("Incoming")
+    # Right after waking up a touch does not count.
+    time.sleep(0.5)
     display.tap(DECLINE)
     anna.until("end in Element", lambda: not anna.in_call(), 40)
     return (at - start) * 1000, (at - rang) * 1000

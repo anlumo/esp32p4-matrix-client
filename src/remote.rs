@@ -2,7 +2,8 @@
 //! pictures back, so that the screens can be tested without a finger.
 //!
 //! Commands are lines, on the serial console or on TCP port 4211:
-//! `tap X Y`, `down X Y`, `up`, `button` (the one for the sleep), and only on TCP `shot`,
+//! `tap X Y`, `down X Y`, `up`, `button` (the one for the sleep), `finger X Y` (after 4 s a
+//! touch that the controller itself reports, see `pretended`), and only on TCP `shot`,
 //! which answers with the 720x1280 RGB565 pixels of the glass. `get URL` and `echo URL` (a
 //! websocket) test the network. `audio ...` is in src/remote/sound.rs, `call ...` in
 //! src/remote/calls.rs, `video ...` in src/remote/video.rs.
@@ -483,6 +484,11 @@ fn command(line: &str, events: &Sender<Event>) {
         }
         ("down", Some(x), Some(y)) => {
             let _ = events.send(Event::Touch(Some((x, y))));
+        }
+        ("finger", Some(x), Some(y)) => {
+            // Right after a nap, so that the report comes in the middle of the next one.
+            std::thread::sleep(Duration::from_secs(4));
+            crate::board::touch::pretended::touch(x, y);
         }
         ("button", ..) => {
             let _ = events.send(Event::Button);

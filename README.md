@@ -21,8 +21,9 @@ video calls with people who use Element. The texts on the screen are in German.
   goes on after you chose it, and a red icon shows that it is on.
 - **Do not disturb** ("Nicht stören"), brightness, volumes of loudspeaker and microphone.
 - **Sleep**: a short press of the button "BOOT" next to the USB sockets switches the display off, another
-  one on again. A message or a call from somebody else wakes it, but not with "Nicht stören", and not
-  from a muted room. In a call the button does nothing. After 5 minutes without a touch or a call it
+  one on again, as does a touch, which then presses nothing on the screen. A message or a call from
+  somebody else wakes it, but not with "Nicht stören", and not from a muted room. In a call the button
+  does nothing. After 5 minutes without a touch or a call it
   sleeps by itself; the menu has other times ("Ruhezustand"), and "Nie" for never.
 
 It does not send pictures or files, play videos or voice messages, create group rooms, or make a sound
@@ -189,8 +190,9 @@ all. The media keys of calls are only in memory.
 **Sleep.** What decides about it is in `crates/core/src/sleep.rs`, what it does in `src/sleep.rs` and
 `src/nap.rs`. The time until it sleeps by itself starts again with whatever could wake it, and while a
 call, the camera for QR codes or the setup network is on, it does not run (`keeps_awake` in
-`src/setup.rs`). Panel and codecs are off, nobody asks the touch, and the WiFi saves power (`MAX_MODEM`). The
-ESP32-P4 stands still (light sleep) for 2 s at a time, then looks for packets for at least 150 ms, longer
+`src/setup.rs`). Panel and codecs are off, and the WiFi saves power (`MAX_MODEM`). The
+touch controller goes on and pulls GPIO33 low when there is a finger; that and the button end a nap at
+once. The ESP32-P4 stands still (light sleep) for 2 s at a time, then looks for packets for at least 150 ms, longer
 when there are any. The request for news stays open at the server all the time, so a message is there
 after the next look. A question every 3 s instead kept the processor busy five times as long.
 

@@ -1,5 +1,5 @@
-//! Sleeping: the display is dark until somebody writes or calls, or the button is
-//! pressed again. It begins with the button, or when nobody has used the display for
+//! Sleeping: the display is dark until somebody writes or calls, touches it, or presses
+//! the button again. It begins with the button, or when nobody has used the display for
 //! some minutes.
 
 use std::time::Duration;
@@ -12,6 +12,9 @@ const SHORTEST: Duration = Duration::from_millis(30);
 const LONGEST: Duration = Duration::from_secs(2);
 /// The contacts also bounce at the end.
 const PAUSE: Duration = Duration::from_millis(150);
+/// Whoever touches the glass so soon after the display has woken up has not seen yet what is
+/// on it. It can be the second half of a double tap, or a call can just have come in.
+const UNSEEN: Duration = Duration::from_millis(500);
 
 /// Finds short presses in the level of the pin.
 #[derive(Debug, Default)]
@@ -51,6 +54,19 @@ pub struct Sleep {
     asleep: bool,
     /// When the display was last of use to somebody.
     used: Duration,
+    /// When it woke up.
+    woke: Option<Duration>,
+    finger: Finger,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Finger {
+    #[default]
+    None,
+    /// It touches what is on the screen.
+    Counts,
+    /// It has nothing to do with the screen until it is lifted.
+    Ignored,
 }
 
 impl Sleep {
@@ -60,8 +76,47 @@ impl Sleep {
 
     /// `call`: there is a call on the screen, or it rings.
     pub fn press(&mut self, call: bool, now: Duration) {
-        self.asleep = !self.asleep && !call;
+        if self.asleep {
+            self.end(now);
+        } else if !call {
+            self.begin();
+        }
         self.used = now;
+    }
+
+    /// A finger is on the glass, or not any more. True if that is meant for what is on the
+    /// screen. A new one ends the sleep, and does nothing else.
+    pub fn touch(&mut self, down: bool, now: Duration) -> bool {
+        let before = self.finger;
+        if !down {
+            self.finger = Finger::None;
+            return before != Finger::Ignored;
+        }
+        if before == Finger::None {
+            let unseen = self.woke.is_some_and(|woke| now < woke + UNSEEN);
+            self.finger = match self.asleep || unseen {
+                true => Finger::Ignored,
+                false => Finger::Counts,
+            };
+            if self.asleep {
+                self.end(now);
+            }
+            self.used = now;
+        }
+        self.finger == Finger::Counts
+    }
+
+    fn begin(&mut self) {
+        self.asleep = true;
+        // One that is still there must not end the sleep.
+        if self.finger == Finger::Counts {
+            self.finger = Finger::Ignored;
+        }
+    }
+
+    fn end(&mut self, now: Duration) {
+        self.asleep = false;
+        self.woke = Some(now);
     }
 
     /// Somebody touches the display, or there is a call.
@@ -73,7 +128,9 @@ impl Sleep {
     pub fn idle(&mut self, limit: Option<Duration>, now: Duration) -> bool {
         let is_over = limit.is_some_and(|limit| now.saturating_sub(self.used) >= limit);
         let tired = !self.asleep && is_over;
-        self.asleep |= tired;
+        if tired {
+            self.begin();
+        }
         tired
     }
 
@@ -84,7 +141,11 @@ impl Sleep {
             return false;
         }
         self.used = now;
-        core::mem::take(&mut self.asleep)
+        let wakes = self.asleep;
+        if wakes {
+            self.end(now);
+        }
+        wakes
     }
 }
 
@@ -195,5 +256,69 @@ mod tests {
         // What may not wake it does not keep it awake.
         assert!(!sleep.wake(Cause::Message, true, at(118)));
         assert!(sleep.idle(limit, at(119)));
+    }
+
+    #[test]
+    fn a_touch_ends_the_sleep_and_nothing_else() {
+        let ms = Duration::from_millis;
+        let mut sleep = Sleep::default();
+        assert!(sleep.touch(true, ms(0)), "awake since the start");
+        assert!(sleep.touch(false, ms(100)));
+        sleep.press(false, ms(1000));
+        // It wakes, but does not press what is below it, however long it stays or moves.
+        assert!(!sleep.touch(true, ms(9000)));
+        assert!(!sleep.is_asleep());
+        assert!(!sleep.touch(true, ms(9900)));
+        assert!(!sleep.touch(false, ms(9950)));
+        assert!(sleep.touch(true, ms(10_000)));
+        assert!(sleep.touch(false, ms(10_100)));
+    }
+
+    #[test]
+    fn nobody_presses_what_he_has_not_seen_yet() {
+        let ms = Duration::from_millis;
+        let mut sleep = Sleep::default();
+        // A double tap.
+        sleep.press(false, ms(1000));
+        assert!(!sleep.touch(true, ms(9000)));
+        assert!(!sleep.touch(false, ms(9060)));
+        assert!(!sleep.touch(true, ms(9250)));
+        assert!(!sleep.touch(false, ms(9800)));
+        assert!(sleep.touch(true, ms(9900)));
+        assert!(sleep.touch(false, ms(9950)));
+        // A call wakes it, and the finger is already on its way.
+        sleep.press(false, ms(20_000));
+        assert!(sleep.wake(Cause::IncomingCall, false, ms(30_000)));
+        assert!(!sleep.touch(true, ms(30_400)));
+        assert!(!sleep.touch(false, ms(30_600)));
+        assert!(sleep.touch(true, ms(30_700)));
+    }
+
+    #[test]
+    fn a_finger_from_before_the_sleep_does_not_end_it() {
+        let ms = Duration::from_millis;
+        let mut sleep = Sleep::default();
+        assert!(sleep.touch(true, ms(0)));
+        sleep.press(false, ms(1000));
+        assert!(!sleep.touch(true, ms(1100)), "it moves");
+        assert!(sleep.is_asleep());
+        // Nor does it press anything when the sleep is over before it is lifted.
+        sleep.press(false, ms(2000));
+        assert!(!sleep.touch(true, ms(5000)));
+        assert!(!sleep.touch(false, ms(5100)));
+        sleep.press(false, ms(6000));
+        assert!(!sleep.touch(true, ms(7000)));
+        assert!(!sleep.is_asleep());
+    }
+
+    #[test]
+    fn a_touch_starts_the_time_again() {
+        let at = Duration::from_secs;
+        let mut sleep = Sleep::default();
+        assert!(sleep.idle(Some(at(60)), at(60)));
+        assert!(!sleep.touch(true, at(100)));
+        assert!(!sleep.touch(false, at(101)));
+        assert!(!sleep.idle(Some(at(60)), at(159)));
+        assert!(sleep.idle(Some(at(60)), at(160)));
     }
 }

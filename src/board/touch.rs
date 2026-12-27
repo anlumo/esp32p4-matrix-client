@@ -1,15 +1,19 @@
 //! The touch controller (GT9271, GT911 protocol), polled in its own task so that
-//! drawing never costs a tap.
+//! drawing never costs a tap. While the display sleeps, it says itself when there is one.
 
 use p4m_core::channel::Sender;
-use std::sync::{Condvar, Mutex};
+#[cfg(feature = "remote")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use esp_idf_svc::sys::EspError;
+use esp_idf_svc::sys::*;
 use log::{info, warn};
 
 use super::I2cDevice;
 use super::display::{PANEL_H, PANEL_W};
+use super::wake_pin::WakePin;
 use crate::Event;
 
 const PRODUCT_ID: u16 = 0x8140;
@@ -64,7 +68,7 @@ fn to_picture((x, y): (u16, u16)) -> Option<(u16, u16)> {
 }
 
 pub fn start(events: Sender<Event>) -> Result<(), EspError> {
-    // The address depends on a pin that is not connected.
+    // The address depends on the level of `REPORT_PIN` when it was switched on.
     let address = [0x5D, 0x14]
         .into_iter()
         .find(|a| super::scan_i2c().contains(a))
@@ -87,35 +91,42 @@ pub fn start(events: Sender<Event>) -> Result<(), EspError> {
     Ok(())
 }
 
-/// Nobody may touch the dark display. The controller itself goes on: there is no way to
-/// find out without a finger whether it has woken up again.
-static PAUSED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Low from a report until somebody has read it. Waveshare's own software says that it is
+/// not connected, but it is (R32 in the schematic).
+pub static REPORT_PIN: WakePin = WakePin::new(gpio_num_t_GPIO_NUM_33);
+/// How long to rely on that pin.
+const LOOK_ANYWAY: Duration = Duration::from_secs(1);
+
+/// The display sleeps, so ask only when there is a report.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static TOUCHED: AtomicBool = AtomicBool::new(false);
+static BUS_IN_USE: Mutex<()> = Mutex::new(());
 
 pub fn pause(on: bool) {
-    *PAUSED.0.lock().unwrap() = on;
-    PAUSED.1.notify_all();
+    PAUSED.store(on, Ordering::Relaxed);
+    REPORT_PIN.notify();
 }
 
-/// Returns whether there was a pause.
-fn wait_for_the_end_of_the_pause() -> bool {
-    let mut paused = PAUSED.0.lock().unwrap();
-    let was_paused = *paused;
-    while *paused {
-        paused = PAUSED.1.wait(paused).unwrap();
-    }
-    was_paused
+/// There is a finger on the glass.
+pub fn is_touched() -> bool {
+    TOUCHED.load(Ordering::Relaxed)
+}
+
+/// As long as this exists, there are no questions to the controller. A nap would cut one in
+/// two.
+pub fn keep_off_the_bus() -> MutexGuard<'static, ()> {
+    BUS_IN_USE.lock().unwrap()
 }
 
 fn run(touch: Gt911, events: Sender<Event>) {
+    if REPORT_PIN.attach().is_err() {
+        warn!("a touch wakes the display late");
+    }
     let mut touched: Option<Instant> = None;
     let mut last = None;
     let mut errors = 0_u32;
     loop {
-        if wait_for_the_end_of_the_pause() {
-            (touched, last) = (None, None);
-            // Its last report is from the time of the pause.
-            let _ = touch.clear();
-        }
+        let bus = keep_off_the_bus();
         let report = touch.poll().unwrap_or_else(|e| {
             errors += 1;
             if errors % 100 == 1 {
@@ -123,8 +134,11 @@ fn run(touch: Gt911, events: Sender<Event>) {
             }
             None
         });
+        drop(bus);
         let lost = touched.is_some_and(|t| t.elapsed() > RELEASE_AFTER);
         let event = match report {
+            #[cfg(feature = "remote")]
+            Some(_) if pretended::is_due() => pretended::take().map(Some),
             Some(Some(point)) => to_picture(point).map(Some),
             Some(None) if touched.is_some() => Some(None),
             None if lost => Some(None),
@@ -132,12 +146,56 @@ fn run(touch: Gt911, events: Sender<Event>) {
         };
         if let Some(point) = event {
             touched = point.map(|_| Instant::now());
+            TOUCHED.store(touched.is_some(), Ordering::Relaxed);
             // A resting finger reports the same point over and over.
             if point != last && events.send(Event::Touch(point)).is_err() {
                 return;
             }
             last = point;
         }
-        std::thread::sleep(POLL);
+        if PAUSED.load(Ordering::Relaxed) && touched.is_none() {
+            REPORT_PIN.wait(Some(LOOK_ANYWAY));
+        } else {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+/// A touch without a finger, for tests: after a reset the controller has a report as well,
+/// about 0.4 s later. All is real but what is in it.
+#[cfg(feature = "remote")]
+pub mod pretended {
+    use super::*;
+
+    const RESET: gpio_num_t = gpio_num_t_GPIO_NUM_23;
+    const NONE: u32 = u32::MAX;
+    static POINT: AtomicU32 = AtomicU32::new(NONE);
+
+    pub(super) fn is_due() -> bool {
+        POINT.load(Ordering::Relaxed) != NONE
+    }
+
+    pub(super) fn take() -> Option<(u16, u16)> {
+        let point = POINT.swap(NONE, Ordering::Relaxed);
+        (point != NONE).then_some(((point >> 16) as u16, point as u16))
+    }
+
+    pub fn touch(x: u16, y: u16) {
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let pin = gpio_num_t_GPIO_NUM_33;
+        let bus = keep_off_the_bus();
+        unsafe {
+            gpio_set_level(RESET, 0);
+            gpio_set_direction(RESET, gpio_mode_t_GPIO_MODE_OUTPUT);
+            // The level at the end of the reset selects the address 0x5D.
+            gpio_set_level(pin, 0);
+            gpio_set_direction(pin, gpio_mode_t_GPIO_MODE_OUTPUT);
+            wait(10);
+            gpio_set_level(RESET, 1);
+            wait(60);
+            gpio_set_direction(pin, gpio_mode_t_GPIO_MODE_INPUT);
+        }
+        POINT.store(u32::from(x) << 16 | u32::from(y), Ordering::Relaxed);
+        drop(bus);
     }
 }
