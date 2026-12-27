@@ -256,7 +256,7 @@ impl Ui {
         self.app().global::<Nav>().set_page(page);
     }
 
-    /// Whether the display is to be dark. It then draws nothing and takes no touches.
+    /// Whether the display is to be dark. It then draws nothing.
     pub fn is_asleep(&self) -> bool {
         self.sleep.get().is_asleep()
     }
@@ -267,6 +267,19 @@ impl Ui {
         sleep.press(self.in_call(), self.start.elapsed());
         self.sleep.set(sleep);
         self.catch_up();
+    }
+
+    /// A finger is on the glass, or not any more. Returns whether the screen may know.
+    pub fn touch(&self, down: bool) -> bool {
+        let mut sleep = self.sleep.get();
+        let counts = sleep.touch(down, self.start.elapsed());
+        let wakes = self.is_asleep() && !sleep.is_asleep();
+        self.sleep.set(sleep);
+        if wakes {
+            info!("a touch ends the sleep");
+            self.catch_up();
+        }
+        counts
     }
 
     /// There is a call on the screen, or it rings.

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use esp_idf_svc::sys::*;
 use log::{info, warn};
 
+use crate::board::touch;
 use crate::{sleep, wifi};
 
 const NAP: Duration = Duration::from_secs(2);
@@ -91,7 +92,8 @@ impl Naps {
                 self.missing.saturating_sub(1)
             };
             self.read = read;
-            if self.missing == 0 && !wifi_chip_is_busy() && !sleep::is_pressed() {
+            let held = sleep::BUTTON.is_low() || touch::is_touched();
+            if self.missing == 0 && !wifi_chip_is_busy() && !held {
                 self.nap();
                 self.missing = 1;
             }
@@ -111,17 +113,23 @@ impl Naps {
 
     fn nap(&mut self) {
         let start = Instant::now();
-        sleep::let_button_wake(true);
+        let pins = [&sleep::BUTTON, &touch::REPORT_PIN];
+        let bus = touch::keep_off_the_bus();
+        pins.iter().for_each(|pin| pin.let_wake(true));
         let rc = unsafe {
+            esp_sleep_enable_gpio_wakeup();
             esp_sleep_enable_timer_wakeup(NAP.as_micros() as u64);
             esp_light_sleep_start()
         };
         let slept = start.elapsed();
         // First, or a short press would be over already.
-        sleep::let_button_wake(false);
+        pins.iter().for_each(|pin| pin.let_wake(false));
+        drop(bus);
         catch_up(slept);
         if rc != ESP_OK {
             warn!("no nap: {rc}");
+        } else if slept < NAP * 9 / 10 {
+            info!("nap {} ended early: {slept:?}", self.count);
         } else if self.count % LOG == 0 {
             info!("nap {}: {slept:?}", self.count);
         }

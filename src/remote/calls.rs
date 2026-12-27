@@ -20,17 +20,22 @@
 //! - `power`: voltage at the connector for the battery, temperature of the chip, its clock,
 //!   and `wifi_ps_type_t`
 //! - `threads`: bytes of internal memory that 50 threads leave behind
+//! - `blocks`: what is in use in the internal memory, as SIZE:COUNT
 //! - `profile CORE SECONDS`: for tools/profile.py
 //!
 //! Answers are a line with the length in bytes, then the text.
 
+use core::ffi::c_void;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use esp_idf_svc::hal::cpu::Core;
-use esp_idf_svc::sys::{EspError, MALLOC_CAP_INTERNAL, heap_caps_get_free_size};
+use esp_idf_svc::sys::{
+    EspError, MALLOC_CAP_INTERNAL, heap_caps_get_free_size, heap_caps_walk, walker_block_info_t,
+    walker_heap_into_t,
+};
 use p4m_app::matrix::Matrix;
 use p4m_sound::meter::Meter;
 use p4m_sound::{STEP, VOICE_RATE, VOICE_STEP, level};
@@ -127,6 +132,33 @@ fn left_by_threads() -> i32 {
     before - free()
 }
 
+/// How many blocks of which size are in use in the internal memory. Two answers compared
+/// show what grows.
+fn blocks() -> String {
+    const SIZES: usize = 400;
+    struct Sizes([(usize, u32); SIZES]);
+    unsafe extern "C" fn count(
+        _: walker_heap_into_t,
+        block: walker_block_info_t,
+        sizes: *mut c_void,
+    ) -> bool {
+        // SAFETY: only `blocks` passes this function on, with its own list. The heap is
+        // locked, so nothing here may allocate.
+        let Sizes(sizes) = unsafe { &mut *sizes.cast::<Sizes>() };
+        if block.used
+            && let Some(entry) = sizes.iter_mut().find(|e| e.1 == 0 || e.0 == block.size)
+        {
+            *entry = (block.size, entry.1 + 1);
+        }
+        true
+    }
+    let mut sizes = Box::new(Sizes([(0, 0); SIZES]));
+    unsafe { heap_caps_walk(MALLOC_CAP_INTERNAL, Some(count), (&raw mut *sizes).cast()) };
+    sizes.0.sort_unstable();
+    let used = sizes.0.iter().filter(|e| e.1 > 0);
+    used.map(|(size, n)| format!("{size}:{n} ")).collect()
+}
+
 pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<()> {
     static LAST: Mutex<Option<Load>> = Mutex::new(None);
     let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -165,6 +197,7 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
             let times = p4m_livekit::bench::encryption(bytes);
             format!("{times}; the same as in software: {same:?}\n")
         }
+        "blocks" => blocks() + "\n",
         "gaps" => {
             let (out, missed) = audio::gaps();
             format!("{out} {missed} {}\n", super::memory())

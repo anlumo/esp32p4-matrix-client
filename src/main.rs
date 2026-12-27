@@ -147,8 +147,11 @@ fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver
 fn handle(event: Event, screen: &mut Screen, setup: &Setup) {
     match event {
         Event::Button => setup.ui.press_button(),
-        Event::Touch(_) if setup.ui.is_asleep() => {}
-        Event::Touch(point) => screen.touch(point),
+        Event::Touch(point) => {
+            if setup.ui.touch(point.is_some()) {
+                screen.touch(point);
+            }
+        }
         Event::Wifi(event) => setup.show(&screen.app, event),
         Event::Matrix(update) => setup.ui.update(update),
         Event::Preview(picture) => screen.set_preview(picture),

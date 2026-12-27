@@ -21,6 +21,7 @@ mod panel_init;
 #[cfg(feature = "remote")]
 pub mod power;
 pub mod touch;
+pub mod wake_pin;
 
 use std::sync::OnceLock;
 

@@ -71,6 +71,19 @@ fn sleep() {
     device.sim.draw();
     assert!(device.sim.area(messages) == before, "another place");
 
+    println!("--- A touch wakes it and does nothing else, nor does a second one at once ---");
+    device.ui.press_button();
+    assert!(!device.ui.touch(true));
+    assert!(!device.ui.is_asleep());
+    assert!(!device.ui.touch(false));
+    assert!(!device.ui.touch(true), "a double tap");
+    assert!(!device.ui.touch(false));
+    device.run(Duration::from_millis(600));
+    assert!(device.ui.touch(true));
+    assert!(device.ui.touch(false));
+    device.sim.draw();
+    assert!(device.sim.area(messages) == before, "another place");
+
     println!("--- Own messages, read marks and typing do not wake it ---");
     device.ui.press_button();
     let phone = person(&name, &name);
