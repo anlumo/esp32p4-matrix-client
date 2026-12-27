@@ -5,13 +5,16 @@ use std::path::Path;
 
 use p4m_sim::Sim;
 use p4m_ui::slint::{Color, ComponentHandle, ModelRc, VecModel};
-use p4m_ui::{App, Call, CallStep, Chat, MessageRow, Nav, Network, Page, RoomRow, Wifi, WifiStep};
+use p4m_ui::{
+    App, Battery, Call, CallStep, Chat, MessageRow, Nav, Network, Page, RoomRow, Wifi, WifiStep,
+};
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or("screenshots".into());
     let mut camera = Sim::new(Path::new(&dir));
     let app = camera.app.as_weak().unwrap();
 
+    app.global::<Battery>().set_percent(80);
     let wifi = app.global::<Wifi>();
     camera.shoot("wifi-1-scan");
     let networks = [

@@ -7,15 +7,16 @@ use std::rc::Rc;
 use p4m_sim::Sim;
 use p4m_ui::slint::{Color, ComponentHandle, Image, ModelRc, SharedPixelBuffer, VecModel};
 use p4m_ui::{
-    App, Backlight, Call, CallCamera, CallStep, Chat, DoNotDisturb, KeyboardInput, Login,
+    App, Backlight, Battery, Call, CallCamera, CallStep, Chat, DoNotDisturb, KeyboardInput, Login,
     MessageRow, Nav, Network, Page, People, Person, Picture, PictureState, RoomRow, TrustLevel,
     Verify, VerifyStep, Viewer, Volume, Wifi, WifiStep,
 };
 
-/// `StatusArea` in crates/ui/ui/status.slint.
-const AREA: (usize, usize, usize, usize) = (1240, 0, 40, 40);
-/// The rest of it, for the camera.
-const CAMERA_AREA: (usize, usize, usize, usize) = (1240, 40, 40, 32);
+/// The moon in `StatusArea` in crates/ui/ui/status.slint.
+const AREA: (usize, usize, usize, usize) = (1240, 0, 40, 26);
+/// The rest of it. The headings end with a line below that.
+const BATTERY_AREA: (usize, usize, usize, usize) = (1240, 26, 40, 24);
+const CAMERA_AREA: (usize, usize, usize, usize) = (1240, 50, 40, 25);
 /// `Theme.bg`, #0f1318 in the colours of the glass.
 const BACKGROUND: u16 = (0x0f >> 3) << 11 | (0x13 >> 2) << 5 | 0x18 >> 3;
 const LONG: &str = "Ein sehr langer Name, der über die ganze Breite des Bildschirms geht \
@@ -310,8 +311,9 @@ const PAGES: [(&str, Open); 46] = [
     }),
 ];
 
-fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
+fn the_icons_are_at_the_same_place_on_every_page(sim: &mut Sim) {
     let mut icon = None;
+    let mut battery = None;
     for (name, open) in PAGES {
         // Fresh, so that nothing is left of the page before.
         sim.app.global::<Nav>().set_page(Page::Login);
@@ -335,8 +337,21 @@ fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
             off.iter().all(|&p| p == BACKGROUND),
             "{name} uses the status area"
         );
+        let empty = sim.area(BATTERY_AREA);
+        assert!(
+            empty.iter().all(|&p| p == BACKGROUND),
+            "{name} uses the place of the battery"
+        );
+        sim.app.global::<Battery>().set_percent(65);
         sim.app.global::<DoNotDisturb>().set_on(true);
         sim.shoot(&format!("dnd-{name}"));
+        let shown = sim.area(BATTERY_AREA);
+        assert!(shown != empty, "{name}: no battery");
+        assert!(
+            *battery.get_or_insert_with(|| shown.clone()) == shown,
+            "{name}: another battery"
+        );
+        sim.app.global::<Battery>().set_percent(-1);
         let on = sim.area(AREA);
         let lit = on.iter().filter(|&&p| p != BACKGROUND).count();
         assert!((100..400).contains(&lit), "{name}: {lit} pixels");
@@ -345,7 +360,30 @@ fn the_icon_is_at_the_same_place_on_every_page(sim: &mut Sim) {
         // Drawn over by what is below, without help.
         sim.update();
         assert!(sim.area(AREA) == off, "{name}: something is left");
+        assert!(sim.area(BATTERY_AREA) == empty, "{name}: something is left");
     }
+}
+
+/// Every number fits, and it changes its colour when it is time to charge.
+fn the_battery_can_be_read(sim: &mut Sim) {
+    chat(sim).set_room("1".into());
+    let mut looks = Vec::new();
+    for percent in (0..=100).step_by(5) {
+        sim.app.global::<Battery>().set_percent(percent);
+        if [0, 10, 20, 50, 100].contains(&percent) {
+            sim.shoot(&format!("battery-{percent}"));
+        }
+        sim.draw();
+        let look = sim.area(BATTERY_AREA);
+        assert!(!looks.contains(&look), "{percent} looks like another one");
+        looks.push(look);
+        // Not beyond its place.
+        for beside in [AREA, CAMERA_AREA, (1236, 26, 4, 24)] {
+            let clean = sim.area(beside).iter().all(|&p| p == BACKGROUND);
+            assert!(clean, "{percent}: something at {beside:?}");
+        }
+    }
+    sim.app.global::<Battery>().set_percent(-1);
 }
 
 fn the_icon_lets_touches_through(sim: &mut Sim) {
@@ -374,6 +412,7 @@ fn do_not_disturb() {
     let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
     let mut sim = Sim::new(&shots);
     the_switch_is_kept(&mut sim);
-    the_icon_is_at_the_same_place_on_every_page(&mut sim);
+    the_icons_are_at_the_same_place_on_every_page(&mut sim);
+    the_battery_can_be_read(&mut sim);
     the_icon_lets_touches_through(&mut sim);
 }
