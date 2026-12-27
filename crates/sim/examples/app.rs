@@ -1,10 +1,10 @@
 //! The whole app on the PC, operated by commands on stdin, for tests with Element Web
-//! (testserver/test_pictures.py):
+//! (testserver/test_pictures.py and test_changes.py):
 //!
 //!   cargo run -p p4m-sim --example app -- <server> <user> <password>
 //!
-//! tap <x> <y>, drag <x> <y> <x> <y>, shoot <name>, join <room>, open <room>, rows,
-//! viewer, slowest, quit. Each one ends with a line "ok".
+//! tap <x> <y>, hold <x> <y>, drag <x> <y> <x> <y>, type <text>, accept, shoot <name>,
+//! join <room>, open <room>, rows, viewer, slowest, quit. Each one ends with a line "ok".
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -55,6 +55,13 @@ fn main() {
         let at: Vec<f32> = rest.split(' ').filter_map(|n| n.parse().ok()).collect();
         match (command, &at[..]) {
             ("tap", [x, y]) => device.sim.tap(*x, *y),
+            ("hold", [x, y]) => {
+                device.sim.press(*x, *y);
+                device.run(Duration::from_millis(700));
+                device.sim.release(*x, *y);
+            }
+            ("type", _) => device.sim.type_text(rest),
+            ("accept", _) => device.sim.accept(),
             ("drag", [x, y, to_x, to_y]) => device.sim.drag((*x, *y), (*to_x, *to_y)),
             ("shoot", _) => device.sim.shoot(rest),
             ("join", _) => matrix.join(&RoomId::parse(rest).unwrap()),
@@ -86,14 +93,15 @@ fn rows(sim: &Sim) {
     for row in chat.get_messages().iter() {
         let picture = &row.picture;
         println!(
-            "row|{}|{}|{:?}|{}x{}|{}|{}",
-            row.text,
+            "row|{}|{}|{:?}|{}x{}|{}|{}|{}",
+            row.text.replace('\n', "\\n"),
             !picture.key.is_empty(),
             picture.state,
             picture.width,
             picture.height,
             corners(&picture.pixels),
-            picture.hint
+            picture.hint,
+            row.note
         );
     }
 }

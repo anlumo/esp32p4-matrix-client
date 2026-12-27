@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod calls;
+pub mod gate;
 
 use p4m_core::channel::{channel, Receiver};
 use std::path::{Path, PathBuf};

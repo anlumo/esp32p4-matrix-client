@@ -18,7 +18,6 @@ pub mod gcm;
 pub mod load;
 #[rustfmt::skip]
 mod panel_init;
-#[cfg(feature = "remote")]
 pub mod power;
 pub mod touch;
 pub mod wake_pin;

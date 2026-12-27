@@ -14,7 +14,7 @@ use log::{info, warn};
 use p4m_client::api::{CERTIFICATE, Error, Http, ServerError};
 use p4m_client::client::Client;
 use p4m_client::media::PictureError;
-use p4m_client::room::Image;
+use p4m_client::room::{Edit, Image};
 use p4m_client::trust::{Trust, Verification};
 use p4m_core::kv::Kv;
 use p4m_core::picture::JpegUnit;
@@ -114,6 +114,12 @@ enum Command {
         room: OwnedRoomId,
         transaction: String,
         text: String,
+    },
+    Edit(OwnedRoomId, Edit),
+    Delete {
+        room: OwnedRoomId,
+        event_id: String,
+        transaction: String,
     },
     Older(OwnedRoomId),
     MarkRead(OwnedRoomId),
@@ -248,10 +254,11 @@ impl Matrix {
         }
     }
 
-    /// Take a message that failed off the screen and out of the store.
+    /// Take a message that failed off the screen and out of the store, or show the old text
+    /// again if it was an edit.
     pub fn drop_unsent(&self, room: &OwnedRoomId, transaction: &str) {
         let Some(client) = self.client() else { return };
-        if client.drop_unsent(room, transaction) {
+        if !client.drop_edit(room, transaction) && client.drop_unsent(room, transaction) {
             let _ = self.shared.outbox.send(Outbox::Drop {
                 client,
                 room: room.clone(),
@@ -261,8 +268,33 @@ impl Matrix {
     }
 
     pub fn retry(&self, room: &OwnedRoomId, transaction: &str) {
-        if let Some(text) = self.client().and_then(|c| c.retry_text(room, transaction)) {
+        let Some(client) = self.client() else { return };
+        if let Some(text) = client.retry_text(room, transaction) {
             self.deliver(room, transaction.into(), text);
+        } else if let Some(edit) = client.retry_edit(room, transaction) {
+            self.send(Command::Edit(room.clone(), edit));
+        }
+    }
+
+    /// Give one of our messages a new text: at once on the screen, then on the server.
+    /// False if that is not possible (any more). An edit is not stored: when the power goes
+    /// before the server has it, the old text stays.
+    pub fn edit(&self, room: &OwnedRoomId, event_id: &str, text: &str) -> bool {
+        let client = self.client();
+        let edit = client.and_then(|c| c.prepare_edit(room, event_id, text));
+        let edit = edit.map(|edit| self.send(Command::Edit(room.clone(), edit)));
+        edit.is_some()
+    }
+
+    /// Delete one of our messages for everybody.
+    pub fn delete(&self, room: &OwnedRoomId, event_id: &str) {
+        let client = self.client();
+        if let Some(transaction) = client.and_then(|c| c.prepare_deletion(room, event_id)) {
+            self.send(Command::Delete {
+                room: room.clone(),
+                event_id: event_id.into(),
+                transaction,
+            });
         }
     }
 
@@ -635,6 +667,18 @@ impl Worker {
                     warn!("sending: {e}");
                 }
                 (Ok(()), "")
+            }
+            Command::Edit(room, edit) => {
+                let result = client.deliver_edit(&room, &edit);
+                (result, "Bearbeiten hat nicht geklappt")
+            }
+            Command::Delete {
+                room,
+                event_id,
+                transaction,
+            } => {
+                let result = client.deliver_deletion(&room, &event_id, &transaction);
+                (result, "Löschen hat nicht geklappt")
             }
             Command::Older(room) => {
                 let result = client.load_older(&room);

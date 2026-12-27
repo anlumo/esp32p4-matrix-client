@@ -3,6 +3,7 @@
 //! The main task owns the screens. Everything else runs in its own task and
 //! reports with an [`Event`].
 
+mod battery;
 mod board;
 mod calls;
 mod clock;
@@ -33,6 +34,7 @@ use p4m_core::channel::{Receiver, RecvTimeoutError, channel};
 use p4m_ui::slint::ComponentHandle;
 use p4m_ui::{App, Backlight, Call, KeyboardInput, Nav};
 
+use battery::Meter;
 use board::audio;
 use board::display::{Display, set_backlight};
 use board::ppa::{Picture, Shared};
@@ -108,6 +110,7 @@ fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver
     log_memory();
     let mut memory_logged = Instant::now();
     let mut pause = Duration::ZERO;
+    let mut meter = Meter::new();
     // The main loop feeds the watchdog; a stuck one restarts the board.
     unsafe { esp_task_wdt_add(core::ptr::null_mut()) };
     loop {
@@ -133,6 +136,7 @@ fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver
             // The next one can still be on its way when the user looks at the chats.
             screen.hide_videos();
         }
+        meter.follow(&screen.app, asleep);
         pause = match asleep {
             true => sleeper.rest(&screen),
             false => screen.update(),

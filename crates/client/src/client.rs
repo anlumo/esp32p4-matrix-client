@@ -25,27 +25,30 @@ use ruma::api::client::membership::{get_member_events, join_room_by_id, leave_ro
 use ruma::api::client::message::{get_message_events, send_message_event};
 use ruma::api::client::profile::get_profile;
 use ruma::api::client::read_marker::set_read_marker;
+use ruma::api::client::redact::redact_event;
+use ruma::api::client::relations::get_relating_events_with_rel_type;
 use ruma::api::client::room::create_room;
 use ruma::api::client::session::{get_login_types, login, logout};
 use ruma::api::client::sync::sync_events::v3 as sync_events;
 use ruma::api::client::to_device::send_event_to_device;
 use ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
 use ruma::api::client::user_directory::search_users;
+use ruma::events::relation::RelationType;
 use ruma::events::room::encryption::RoomEncryptionEventContent;
 use ruma::events::room::history_visibility::HistoryVisibility;
 use ruma::events::sticky::StickyDurationMs;
 use ruma::events::{AnyMessageLikeEventContent, GlobalAccountDataEventType};
 use ruma::serde::Raw;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId,
-    UInt, UserId,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId,
+    RoomId, TransactionId, UInt, UserId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::to_raw_value;
 
 use crate::api::{Api, Error, Http, Result, TIMEOUT};
-use crate::room::{CALL_MEMBER, Event, Message, Room};
+use crate::room::{CALL_MEMBER, Edit, Event, Message, Room};
 use crate::signal::Signals;
 use crate::store::FlashCryptoStore;
 use crate::trust::TrustState;
@@ -69,6 +72,10 @@ const STATE_TYPES: [&str; 7] = [
     CALL_MEMBER,
 ];
 const MEGOLM: &str = "m.megolm.v1.aes-sha2";
+/// For what is left of a deleted message. Synapse allows one event in 5 s after the first
+/// ten.
+const REDACT_TRIES: u32 = 5;
+const REDACT_PAUSE: Duration = Duration::from_secs(10);
 /// We show messages from devices that nobody has verified, as other clients do.
 const DECRYPTION: DecryptionSettings = DecryptionSettings {
     sender_device_trust_requirement: TrustRequirement::Untrusted,
@@ -467,7 +474,8 @@ impl Client {
     /// original, to try again later.
     fn read_event(&self, room: &RoomId, json: &str) -> Option<(Event, Option<String>)> {
         let event = parse(json)?;
-        if event.kind != "m.room.encrypted" || event.state_key.is_some() {
+        let is_deleted = event.unsigned.redacted_because.is_some();
+        if event.kind != "m.room.encrypted" || event.state_key.is_some() || is_deleted {
             return Some((event, None));
         }
         match self.decrypt(room, json, &event) {
@@ -783,6 +791,128 @@ impl Client {
         let transaction = self.prepare_text(id, text);
         let transaction = transaction.ok_or_else(|| internal("not in this room"))?;
         self.deliver(id, &transaction, text)
+    }
+
+    // --- Changing our own messages ---
+
+    /// Show a new text for one of our messages, for [`Self::deliver_edit`]. `None` if the
+    /// message is not there, has no text or is being changed already.
+    pub fn prepare_edit(&self, id: &RoomId, event_id: &str, text: &str) -> Option<Edit> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let transaction = TransactionId::new();
+        let room = rooms.get_mut(id)?;
+        room.edit(event_id, self.user.as_str(), transaction.as_str(), text)
+    }
+
+    /// Take an edit that failed up again, for [`Self::deliver_edit`].
+    pub fn retry_edit(&self, id: &RoomId, transaction: &str) -> Option<Edit> {
+        let mut rooms = self.rooms.lock().unwrap();
+        rooms.get_mut(id)?.retry_edit(transaction)
+    }
+
+    /// Show the old text again after an edit failed. False if there is none.
+    pub fn drop_edit(&self, id: &RoomId, transaction: &str) -> bool {
+        let mut rooms = self.rooms.lock().unwrap();
+        rooms.get_mut(id).is_some_and(|r| r.drop_edit(transaction))
+    }
+
+    /// Send a prepared edit. If that fails, the message shows it too.
+    pub fn deliver_edit(&self, id: &RoomId, edit: &Edit) -> Result<()> {
+        let result = edit.content().ok_or_else(|| internal("not a text"));
+        let result = result
+            .and_then(|content| self.send_event(id, "m.room.message", &content, &edit.transaction));
+        self.changed(id, &edit.event_id, &edit.transaction, result.map(|_| ()))
+    }
+
+    /// Mark one of our messages as about to be deleted, and return the transaction for
+    /// [`Self::deliver_deletion`].
+    pub fn prepare_deletion(&self, id: &RoomId, event_id: &str) -> Option<String> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let transaction = TransactionId::new().to_string();
+        let room = rooms.get_mut(id)?;
+        room.delete(event_id, self.user.as_str(), &transaction)
+            .then_some(transaction)
+    }
+
+    /// Delete a message for everybody. If that fails, it stays.
+    pub fn deliver_deletion(&self, id: &RoomId, event_id: &str, transaction: &str) -> Result<()> {
+        let result = self.redact_with_edits(id, event_id, transaction);
+        self.changed(id, event_id, transaction, result)
+    }
+
+    /// An error does not count if the sync has already brought the change.
+    fn changed(
+        &self,
+        id: &RoomId,
+        event_id: &str,
+        transaction: &str,
+        result: Result<()>,
+    ) -> Result<()> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let waits = rooms
+            .get_mut(id)
+            .is_none_or(|r| r.changed(event_id, transaction, result.is_ok()));
+        if waits { result } else { Ok(()) }
+    }
+
+    /// The server only empties the one event that is named. Edits are events of their own
+    /// and contain the text as well.
+    fn redact_with_edits(&self, id: &RoomId, event_id: &str, transaction: &str) -> Result<()> {
+        let event_id = EventId::parse(event_id).map_err(internal)?;
+        // Before the message is gone: a failure up to here changes nothing.
+        let edits = self.edits_of(id, &event_id)?;
+        self.redact(id, event_id, transaction)?;
+        for edit in edits {
+            // The message is gone already: nobody can ask for this a second time.
+            let transaction = TransactionId::new();
+            let mut tries = 0;
+            while let Err(e) = self.redact(id, edit.clone(), transaction.as_str()) {
+                tries += 1;
+                if tries == REDACT_TRIES || !e.is_temporary() {
+                    return Err(e);
+                }
+                let wait = match &e {
+                    Error::Server(e) => e.retry_after,
+                    _ => None,
+                };
+                std::thread::sleep(wait.unwrap_or(REDACT_PAUSE).min(REDACT_PAUSE));
+            }
+        }
+        Ok(())
+    }
+
+    fn redact(&self, id: &RoomId, event_id: OwnedEventId, transaction: &str) -> Result<()> {
+        let request = redact_event::v3::Request::new(id.to_owned(), event_id, transaction.into());
+        self.api.call(request)?;
+        Ok(())
+    }
+
+    /// Our edits of a message of ours.
+    fn edits_of(&self, id: &RoomId, event_id: &EventId) -> Result<Vec<OwnedEventId>> {
+        let mut edits = Vec::new();
+        let mut from = None;
+        loop {
+            let mut request = get_relating_events_with_rel_type::v1::Request::new(
+                id.to_owned(),
+                event_id.to_owned(),
+                RelationType::Replacement,
+            );
+            request.from = from;
+            let page = match self.api.call(request) {
+                // Servers from before 2022.
+                Err(Error::Server(e)) if e.code == "M_UNRECOGNIZED" => return Ok(edits),
+                page => page?,
+            };
+            let events = page.chunk.iter().filter_map(|e| parse(e.json().get()));
+            let ours = events.filter(|e| {
+                e.sender == self.user.as_str() && e.unsigned.redacted_because.is_none()
+            });
+            edits.extend(ours.filter_map(|e| EventId::parse(e.event_id).ok()));
+            from = page.next_batch;
+            if from.is_none() {
+                return Ok(edits);
+            }
+        }
     }
 
     /// Either the server says so, or it did once.

@@ -112,6 +112,7 @@ impl Ui {
             }
             to.show_room();
         });
+        ui.connect_changes(&chat);
         let to = ui.clone();
         chat.on_older(move || to.load_older());
         let to = ui.clone();
@@ -141,6 +142,47 @@ impl Ui {
         ui.connect_people(app);
         ui.connect_pictures(app);
         ui
+    }
+
+    /// Editing and deleting our own messages.
+    fn connect_changes(self: &Rc<Self>, chat: &Chat) {
+        let to = self.clone();
+        chat.on_text_of(move |id| to.text_of(&id).unwrap_or_default().into());
+        let to = self.clone();
+        chat.on_save(move |id, text| {
+            let text = text.trim();
+            let Some(room) = to.open.borrow().clone() else {
+                return false;
+            };
+            if text.is_empty() {
+                return false;
+            }
+            let is_same = to.text_of(&id).is_some_and(|old| old.trim() == text);
+            let is_saved = is_same || to.matrix.edit(&room, &id, text);
+            if !is_saved {
+                let reason = "Diese Nachricht lässt sich nicht mehr bearbeiten";
+                to.update(Update::Failed(reason.into()));
+            }
+            to.show_room();
+            is_saved
+        });
+        let to = self.clone();
+        chat.on_delete(move |id| {
+            if let Some(room) = &*to.open.borrow() {
+                to.matrix.delete(room, &id);
+            }
+            to.show_room();
+        });
+    }
+
+    /// The text of a message in the open room.
+    fn text_of(&self, event_id: &str) -> Option<String> {
+        let room = self.open.borrow().clone()?;
+        let text = self.matrix.client()?.with_room(&room, |room| {
+            let message = room.messages().iter().find(|m| m.id == event_id)?;
+            message.text().map(String::from)
+        });
+        text.flatten()
     }
 
     fn connect_verify(self: &Rc<Self>, app: &App) {
@@ -570,9 +612,19 @@ impl Ui {
         let is_own = message.sender == own;
         let sender = room.member_name(&message.sender);
         let same_sender = before.is_some_and(|b| b.sender == message.sender);
+        let change = message.change.as_ref();
+        let failed_edit = change.filter(|c| c.failed);
+        let can_change = is_own && message.state == SendState::Sent && change.is_none();
         MessageRow {
-            transaction: match message.state {
-                SendState::Failed => message.transaction.as_deref().unwrap_or("").into(),
+            id: if can_change {
+                message.id.as_str().into()
+            } else {
+                SharedString::new()
+            },
+            editable: message.text().is_some(),
+            transaction: match (message.state, failed_edit) {
+                (SendState::Failed, _) => message.transaction.as_deref().unwrap_or("").into(),
+                (_, Some(edit)) => edit.transaction.as_str().into(),
                 _ => SharedString::new(),
             },
             day: if new_day {
@@ -585,28 +637,34 @@ impl Ui {
             } else {
                 sender.into()
             },
-            text: match &message.body {
+            text: match message.shown() {
                 Body::Image(image) => image.caption.as_deref().unwrap_or("").into(),
                 body => body_text(body, sender).into(),
             },
             picture: self.pictures.row(message),
-            note: match message.state {
-                SendState::Sending => "wird gesendet…".into(),
-                SendState::Failed => {
-                    format!("nicht gesendet · {}", clock::time_text(message.time)).into()
-                }
-                SendState::Sent if message.edited => {
-                    format!("bearbeitet · {}", clock::time_text(message.time)).into()
-                }
-                SendState::Sent => clock::time_text(message.time).into(),
-            },
+            note: note(message).into(),
             own: is_own,
             quiet: !matches!(
                 message.body,
                 Body::Text(_) | Body::Emote(_) | Body::Image(_)
             ),
-            failed: message.state == SendState::Failed,
+            failed: message.state == SendState::Failed || failed_edit.is_some(),
+            failed_edit: failed_edit.is_some(),
         }
+    }
+}
+
+/// Below a message: when it was, and what is going on with it.
+fn note(message: &Message) -> String {
+    let time = clock::time_text(message.time);
+    match (message.state, &message.change) {
+        (SendState::Sending, _) => "wird gesendet…".into(),
+        (SendState::Failed, _) => format!("nicht gesendet · {time}"),
+        (_, Some(change)) if change.failed => format!("Änderung nicht gesendet · {time}"),
+        (_, Some(change)) if change.body.is_some() => "wird geändert…".into(),
+        (_, Some(_)) => "wird gelöscht…".into(),
+        _ if message.edited => format!("bearbeitet · {time}"),
+        _ => time,
     }
 }
 
@@ -682,7 +740,7 @@ fn body_text(body: &Body, sender: &str) -> String {
 fn room_row(room: &RoomInfo, own: &str, now: u64) -> RoomRow {
     let name = room_name(room.name.clone());
     let preview = room.last.as_ref().map_or(String::new(), |message| {
-        let text = body_text(&message.body, &message.sender);
+        let text = body_text(message.shown(), &message.sender);
         // One line, and not the whole novel.
         let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let text: String = text.chars().take(80).collect();

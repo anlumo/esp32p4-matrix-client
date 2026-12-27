@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
 
 /// State event of a device that is in the room's call.
 pub const CALL_MEMBER: &str = "org.matrix.msc3401.call.member";
@@ -35,6 +36,8 @@ pub struct Event {
 pub struct Unsigned {
     /// Set on our own messages, to find the one that is already on the screen.
     pub transaction_id: Option<String>,
+    /// Set when somebody deleted it. Only an empty shell is left then.
+    pub redacted_because: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +107,64 @@ pub struct Message {
     pub state: SendState,
     /// The event as the server sent it, while it cannot be decrypted.
     pub encrypted: Option<String>,
+    pub change: Option<Change>,
+}
+
+/// What the user wants of a message of ours that the server does not know yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub transaction: String,
+    /// The new text, or `None` to delete the message.
+    pub body: Option<Body>,
+    pub failed: bool,
+}
+
+/// A new text for one of our messages, to be sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub event_id: String,
+    pub transaction: String,
+    pub body: Body,
+}
+
+impl Edit {
+    pub fn content(&self) -> Option<Value> {
+        let (kind, text) = match &self.body {
+            Body::Text(text) => ("m.text", text),
+            Body::Emote(text) => ("m.emote", text),
+            _ => return None,
+        };
+        Some(json!({
+            // For clients that do not know edits.
+            "msgtype": kind,
+            "body": format!("* {text}"),
+            "m.new_content": {"msgtype": kind, "body": text},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": self.event_id},
+            // Whoever is named in there has been told already.
+            "m.mentions": {},
+        }))
+    }
+}
+
+impl Message {
+    /// What to show: a new text already while it is on its way.
+    pub fn shown(&self) -> &Body {
+        let new = self.change.as_ref().and_then(|c| c.body.as_ref());
+        new.unwrap_or(&self.body)
+    }
+
+    /// The text, if it is something that can be edited here.
+    pub fn text(&self) -> Option<&str> {
+        match &self.body {
+            Body::Text(text) | Body::Emote(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn has_change(&self, transaction: &str) -> bool {
+        let change = self.change.as_ref();
+        change.is_some_and(|c| c.transaction == transaction)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -290,6 +351,8 @@ impl Room {
                 self.messages.retain(|m| m.id.is_empty() || m.id != target);
                 return None;
             }
+            // Without its content, a deleted encrypted one looks as if the key was missing.
+            _ if event.unsigned.redacted_because.is_some() => return None,
             "m.room.message" | "m.room.encrypted" => {}
             _ => return None,
         }
@@ -301,6 +364,11 @@ impl Room {
                 Some(message) if message.sender == event.sender => {
                     message.body = body;
                     message.edited = true;
+                    // The sync can be faster than the answer.
+                    let transaction = event.unsigned.transaction_id.as_deref();
+                    if transaction.is_some_and(|t| message.has_change(t)) {
+                        message.change = None;
+                    }
                 }
                 Some(_) => {}
                 None => {
@@ -324,6 +392,7 @@ impl Room {
             edited: false,
             state: SendState::Sent,
             encrypted: None,
+            change: None,
         };
         if let Some((sender, body)) = self.edits.remove(&message.id)
             && sender == message.sender
@@ -341,7 +410,8 @@ impl Room {
         });
         match known {
             Some(known) => {
-                *known = message;
+                let change = known.change.take();
+                *known = Message { change, ..message };
                 false
             }
             None => {
@@ -380,7 +450,10 @@ impl Room {
             return;
         };
         match self.read(event) {
-            Some(message) => self.messages[at] = message,
+            Some(message) => {
+                let change = self.messages[at].change.take();
+                self.messages[at] = Message { change, ..message };
+            }
             // It was an edit or a reaction.
             None => self.messages.retain(|m| m.id != event_id),
         }
@@ -397,6 +470,7 @@ impl Room {
             edited: false,
             state: SendState::Sending,
             encrypted: None,
+            change: None,
         });
     }
 
@@ -437,6 +511,107 @@ impl Room {
             m.state != SendState::Failed || m.transaction.as_deref() != Some(transaction)
         });
         self.messages.len() < before
+    }
+
+    /// A message that `user` can change now: their own, and nothing is on its way for it.
+    fn changeable(&mut self, event_id: &str, user: &str) -> Option<&mut Message> {
+        let mut messages = self.messages.iter_mut();
+        messages.find(|m| {
+            m.state == SendState::Sent && m.id == event_id && m.sender == user && m.change.is_none()
+        })
+    }
+
+    /// Show a new text for a message of `user` before the server has it.
+    pub fn edit(
+        &mut self,
+        event_id: &str,
+        user: &str,
+        transaction: &str,
+        text: &str,
+    ) -> Option<Edit> {
+        let message = self.changeable(event_id, user)?;
+        let body = match &message.body {
+            Body::Text(_) => Body::Text(text.into()),
+            Body::Emote(_) => Body::Emote(text.into()),
+            _ => return None,
+        };
+        message.change = Some(Change {
+            transaction: transaction.into(),
+            body: Some(body.clone()),
+            failed: false,
+        });
+        Some(Edit {
+            event_id: event_id.into(),
+            transaction: transaction.into(),
+            body,
+        })
+    }
+
+    /// Mark a message of `user` as about to be deleted. False if that is not possible.
+    pub fn delete(&mut self, event_id: &str, user: &str, transaction: &str) -> bool {
+        let Some(message) = self.changeable(event_id, user) else {
+            return false;
+        };
+        message.change = Some(Change {
+            transaction: transaction.into(),
+            body: None,
+            failed: false,
+        });
+        true
+    }
+
+    /// The result of an edit or a deletion. False if the sync has brought it already.
+    pub fn changed(&mut self, event_id: &str, transaction: &str, worked: bool) -> bool {
+        let Some(at) = self.messages.iter().position(|m| m.id == event_id) else {
+            return true;
+        };
+        let message = &mut self.messages[at];
+        if !message.has_change(transaction) {
+            return false;
+        }
+        match message.change.take() {
+            // The user can send the new text again.
+            Some(change) if !worked && change.body.is_some() => {
+                message.change = Some(Change {
+                    failed: true,
+                    ..change
+                });
+            }
+            Some(Change {
+                body: Some(body), ..
+            }) if worked => {
+                message.body = body;
+                message.edited = true;
+            }
+            _ if worked => {
+                self.messages.remove(at);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn failed_edit(&mut self, transaction: &str) -> Option<&mut Message> {
+        let mut messages = self.messages.iter_mut();
+        messages.find(|m| m.has_change(transaction) && m.change.as_ref().is_some_and(|c| c.failed))
+    }
+
+    /// Send a new text again that failed, as the same transaction like in [`Self::retry`].
+    pub fn retry_edit(&mut self, transaction: &str) -> Option<Edit> {
+        let message = self.failed_edit(transaction)?;
+        let change = message.change.as_mut()?;
+        change.failed = false;
+        Some(Edit {
+            event_id: message.id.clone(),
+            transaction: transaction.into(),
+            body: change.body.clone()?,
+        })
+    }
+
+    /// Back to the old text after an edit failed. False if there is none.
+    pub fn drop_edit(&mut self, transaction: &str) -> bool {
+        let message = self.failed_edit(transaction);
+        message.is_some_and(|m| m.change.take().is_some())
     }
 }
 
@@ -517,8 +692,6 @@ fn without_quote(content: &Value, text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn event(value: Value) -> Event {
@@ -705,6 +878,142 @@ mod tests {
             json!({"type": "m.room.redaction", "content": {"redacts": "$2"}}),
         ));
         assert!(room.messages().is_empty());
+    }
+
+    #[test]
+    fn deleted_messages_do_not_come_back_as_empty_shells() {
+        // What the server keeps of them, for example after a restart.
+        let shell = |id: &str, kind: &str| {
+            event(json!({
+                "type": kind, "event_id": id, "sender": "@a:x", "content": {},
+                "unsigned": {"redacted_because": {"type": "m.room.redaction", "redacts": id}},
+            }))
+        };
+        let mut room = Room::default();
+        assert!(!room.add_new(&shell("$1", "m.room.message")));
+        assert!(!room.add_new(&shell("$2", "m.room.encrypted")));
+        room.add_older(&shell("$3", "m.room.encrypted"));
+        assert!(room.messages().is_empty());
+    }
+
+    /// An event of ours, as the sync brings it.
+    fn echo(mut event: Event, transaction: &str) -> Event {
+        event.unsigned.transaction_id = Some(transaction.into());
+        event
+    }
+
+    #[test]
+    fn only_our_own_sent_texts_can_be_edited() {
+        let mut room = Room::default();
+        room.add_new(&text("$1", "@a:x", "not ours"));
+        room.add_new(&event(json!({
+            "type": "m.room.message", "event_id": "$2", "sender": "@me:x",
+            "content": {"msgtype": "m.file", "body": "x.pdf"},
+        })));
+        room.sending("t1", "@me:x", 5, "on its way");
+        for id in ["$1", "$2", "", "$unknown"] {
+            assert_eq!(room.edit(id, "@me:x", "t2", "new"), None, "{id:?}");
+        }
+        assert_eq!(bodies(&room)[0], "not ours");
+        // The file can go, but not the message of somebody else.
+        assert!(!room.delete("$1", "@me:x", "t3") && !room.delete("", "@me:x", "t3"));
+        assert!(room.delete("$2", "@me:x", "t3"));
+    }
+
+    #[test]
+    fn an_edit_of_ours_is_shown_at_once_and_counts_once() {
+        for sync_first in [false, true] {
+            let mut room = Room::default();
+            room.add_new(&text("$1", "@me:x", "helo"));
+            let edited = room.edit("$1", "@me:x", "t1", "hello").unwrap();
+            assert_eq!(edited.body, Body::Text("hello".into()));
+            let message = &room.messages()[0];
+            assert_eq!(message.shown(), &edited.body);
+            assert_eq!((message.text(), message.edited), (Some("helo"), false));
+            // One after the other.
+            assert_eq!(room.edit("$1", "@me:x", "t2", "again"), None);
+            assert!(!room.delete("$1", "@me:x", "t2"));
+
+            let synced = echo(edit("$2", "@me:x", "$1", "hello"), "t1");
+            if sync_first {
+                room.add_new(&synced);
+                // The answer was lost, but it is there.
+                assert!(!room.changed("$1", "t1", false));
+            } else {
+                assert!(room.changed("$1", "t1", true));
+                room.add_new(&synced);
+            }
+            let message = &room.messages()[0];
+            assert_eq!(
+                (bodies(&room), message.edited),
+                (vec!["hello".into()], true)
+            );
+            assert_eq!(message.change, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_edit_can_be_sent_again_or_dropped() {
+        let mut room = Room::default();
+        let emote = json!({
+            "type": "m.room.message", "event_id": "$1", "sender": "@me:x",
+            "content": {"msgtype": "m.emote", "body": "waves"},
+        });
+        room.add_new(&event(emote));
+        let first = room.edit("$1", "@me:x", "t1", "jumps").unwrap();
+        // Not while it is on its way.
+        assert_eq!(room.retry_edit("t1"), None);
+        assert!(!room.drop_edit("t1"));
+        assert!(room.changed("$1", "t1", false));
+        assert_eq!(room.messages()[0].shown(), &Body::Emote("jumps".into()));
+        assert!(room.messages()[0].change.as_ref().unwrap().failed);
+        assert_eq!(room.retry_edit("t1"), Some(first));
+        // Somebody else of us was faster; ours comes later and counts in the end.
+        room.changed("$1", "t1", false);
+        room.add_new(&edit("$2", "@me:x", "$1", "from the phone"));
+        assert_eq!(room.messages()[0].shown(), &Body::Emote("jumps".into()));
+        assert!(room.drop_edit("t1"));
+        assert_eq!(bodies(&room), ["from the phone"]);
+        assert!(!room.drop_edit("t1"));
+    }
+
+    #[test]
+    fn a_deleted_message_goes_away_and_stays_if_that_failed() {
+        let mut room = Room::default();
+        for id in ["$1", "$2", "$3"] {
+            room.add_new(&text(id, "@me:x", id));
+        }
+        for id in ["$1", "$2"] {
+            assert!(room.delete(id, "@me:x", &format!("t{id}")));
+        }
+        assert_eq!(bodies(&room), ["$1", "$2", "$3"]);
+        // The late echo of the message itself changes nothing.
+        room.add_new(&text("$1", "@me:x", "$1"));
+        assert!(room.changed("$1", "t$1", true));
+        assert!(room.changed("$2", "t$2", false));
+        assert_eq!(bodies(&room), ["$2", "$3"]);
+        assert_eq!(room.messages()[0].change, None);
+        // The sync first, then the answer.
+        assert!(room.delete("$2", "@me:x", "t4"));
+        room.add_new(&event(json!({"type": "m.room.redaction", "redacts": "$2"})));
+        room.changed("$2", "t4", true);
+        assert_eq!(bodies(&room), ["$3"]);
+    }
+
+    #[test]
+    fn the_event_of_an_edit() {
+        let mut room = Room::default();
+        room.add_new(&text("$1", "@me:x", "helo"));
+        let edit = room.edit("$1", "@me:x", "t1", "hello\nyou").unwrap();
+        let sent = event(json!({
+            "type": "m.room.message", "event_id": "$2", "sender": "@me:x",
+            "content": edit.content().unwrap(),
+        }));
+        assert_eq!(sent.content["body"], "* hello\nyou");
+        let mut other = Room::default();
+        other.add_new(&text("$1", "@me:x", "helo"));
+        other.add_new(&sent);
+        assert_eq!(bodies(&other), ["hello\nyou"]);
     }
 
     #[test]

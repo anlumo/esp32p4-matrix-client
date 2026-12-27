@@ -9,24 +9,71 @@ export global DoNotDisturb {
     callback keep(on: bool);
 }
 
+export global Battery {
+    // Of the charge, about; less than 0 if nobody knows.
+    in property <int> percent: -1;
+}
+
+component BatteryIcon inherits Rectangle {
+    property <color> state: Battery.percent <= 10 ? Theme.danger
+        : Battery.percent <= 20 ? Theme.warning : Theme.muted;
+    width: 38px;
+    height: 24px;
+    Rectangle {
+        x: 0;
+        width: 35px;
+        border-radius: 5px;
+        border-width: 2px;
+        border-color: root.state;
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            width: (parent.width - 6px) * clamp(Battery.percent, 0, 100) / 100;
+            height: parent.height - 6px;
+            border-radius: 2px;
+            // Dark enough for the number on it.
+            background: Battery.percent <= 20 ? Theme.danger-pressed : Theme.accent-pressed;
+        }
+        Text {
+            text: Battery.percent;
+            font-size: Theme.small;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: 35px;
+        width: 3px;
+        height: 10px;
+        border-radius: 1px;
+        background: root.state;
+    }
+}
+
 // Small icons at the top right, above all pages. It has no touch area, so touches
-// reach what is below. Every icon has its own place, whatever else is shown: the moon,
-// and below it the camera, which nobody may overlook while it is on.
+// reach what is below. Every icon has its own place, whatever else is shown: the battery
+// next to the buttons of the heading, the moon above it, and below it the camera, which
+// nobody may overlook while it is on.
 export component StatusArea inherits Rectangle {
     width: Theme.status-width;
-    height: 72px;
+    height: 76px;
     if DoNotDisturb.on: Icon {
         x: 8px;
-        y: 10px;
+        y: 1px;
         width: 24px;
         height: 24px;
         commands: Icons.moon;
         fill: self.color;
         stroke-width: 1px;
     }
+    if Battery.percent >= 0: BatteryIcon {
+        x: 1px;
+        y: 26px;
+    }
     if Call.camera == CallCamera.on && Call.step != CallStep.none && Call.step != CallStep.over: Icon {
         x: 8px;
-        y: 42px;
+        y: 50px;
         width: 24px;
         height: 24px;
         commands: Icons.video;

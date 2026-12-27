@@ -1,5 +1,8 @@
-//! What the board can say about its power, for tests: the voltage at the connector for the
-//! battery and the temperature of the chip. It cannot measure a current.
+//! What the board can say about its power: the voltage at the connector for the battery and,
+//! for tests, the temperature of the chip. It cannot measure a current, and the charger's
+//! signal does not lead to the processor.
+
+use std::sync::Mutex;
 
 use esp_idf_svc::sys::*;
 
@@ -13,6 +16,9 @@ const RANGE: adc_atten_t = adc_atten_t_ADC_ATTEN_DB_12;
 /// In mV. Without a battery it is what the charger puts out.
 pub fn battery() -> Result<i32, EspError> {
     const COUNT: i32 = 32;
+    // The ADC can only be taken once.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap();
     let mut unit = core::ptr::null_mut();
     let mut table = core::ptr::null_mut();
     let mut sum = 0;
@@ -53,6 +59,7 @@ pub fn battery() -> Result<i32, EspError> {
 }
 
 /// In degrees Celsius.
+#[cfg(feature = "remote")]
 pub fn temperature() -> Result<f32, EspError> {
     let mut sensor = core::ptr::null_mut();
     let mut value = 0.0;
