@@ -8,3 +8,4 @@
 #include "esp_cam_ctlr_csi.h"
 #include "esp_h264_enc_param_hw.h"
 #include "h264_endless.h"
+#include "soc/rtc.h"

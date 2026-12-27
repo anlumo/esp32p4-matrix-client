@@ -73,6 +73,8 @@ pub enum Update {
     Loaded,
     /// Something in the rooms or messages is different.
     Changed,
+    /// Somebody has written, see [`Client::take_news`].
+    Message,
     /// Whether the server answers.
     Online(bool),
     /// Older messages of this room were loaded.
@@ -530,6 +532,9 @@ fn follow(shared: &Arc<Shared>, client: &Arc<Client>) {
                     shared.host.report(Update::Loaded);
                 } else if !changed.is_empty() {
                     shared.host.report(Update::Changed);
+                }
+                if client.take_news() {
+                    shared.host.report(Update::Message);
                 }
                 shared.calls.synced(client);
                 shared.report_trust(client);

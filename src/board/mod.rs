@@ -11,12 +11,15 @@ macro_rules! camera_modules {
 
 pub mod audio;
 camera_modules!(camera, h264, memory, ov5647, player, ppa, video);
+pub mod clock;
 pub mod display;
 pub mod gcm;
 #[cfg(feature = "remote")]
 pub mod load;
 #[rustfmt::skip]
 mod panel_init;
+#[cfg(feature = "remote")]
+pub mod power;
 pub mod touch;
 
 use std::sync::OnceLock;

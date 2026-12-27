@@ -10,6 +10,7 @@ mod codes;
 mod http;
 mod matrix;
 mod menu;
+mod nap;
 mod net;
 mod portal;
 #[cfg(feature = "remote")]
@@ -17,6 +18,7 @@ mod remote;
 mod screen;
 mod settings;
 mod setup;
+mod sleep;
 mod tasks;
 mod videos;
 mod wifi;
@@ -37,10 +39,11 @@ use board::ppa::{Picture, Shared};
 use screen::Screen;
 use settings::Settings;
 use setup::Setup;
+use sleep::Sleeper;
 use wifi::WifiEvent;
 
 /// The main loop has to feed the watchdog now and then, even when nothing happens.
-const LONGEST_SLEEP: Duration = Duration::from_secs(2);
+const LONGEST_PAUSE: Duration = Duration::from_secs(2);
 const LOG_MEMORY: Duration = Duration::from_secs(60);
 
 mod app_desc {
@@ -51,6 +54,8 @@ mod app_desc {
 pub enum Event {
     /// The finger, as a point of the picture; `None` when it was lifted.
     Touch(Option<(u16, u16)>),
+    /// A short press of the button for the sleep.
+    Button,
     Wifi(WifiEvent),
     Matrix(Update),
     /// The pixels on the glass, for a screenshot.
@@ -88,23 +93,28 @@ fn main() {
     if let Err(e) = board::touch::start(events.clone()) {
         error!("no touch: {e}");
     }
+    sleep::start_button(events.clone());
+    // While the chip naps, the backlight stays off and the ESP32-C6 on.
+    unsafe { esp_sleep_enable_gpio_switch(false) };
     #[cfg(feature = "remote")]
     remote::start_console(events.clone());
     let matrix = matrix::start(device_name(), events.clone()).expect("open the storage");
     let wifi = wifi::start(settings, device_name(), events.clone());
     let setup = Setup::new(&screen.app, &wifi, matrix, events);
-    run(screen, &setup, &inbox)
+    run(screen, &setup, Sleeper::new(wifi), &inbox)
 }
 
-fn run(mut screen: Screen, setup: &Setup, inbox: &Receiver<Event>) -> ! {
+fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver<Event>) -> ! {
     log_memory();
     let mut memory_logged = Instant::now();
-    let mut sleep = Duration::ZERO;
+    let mut pause = Duration::ZERO;
     // The main loop feeds the watchdog; a stuck one restarts the board.
     unsafe { esp_task_wdt_add(core::ptr::null_mut()) };
     loop {
         unsafe { esp_task_wdt_reset() };
-        match inbox.recv_timeout(sleep.min(LONGEST_SLEEP)) {
+        let event = inbox.recv_timeout(pause.min(LONGEST_PAUSE));
+        let since = Instant::now();
+        match event {
             Ok(event) => handle(event, &mut screen, setup),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => unreachable!("`setup` holds a sender"),
@@ -112,6 +122,7 @@ fn run(mut screen: Screen, setup: &Setup, inbox: &Receiver<Event>) -> ! {
         while let Ok(event) = inbox.try_recv() {
             handle(event, &mut screen, setup);
         }
+        let asleep = sleeper.follow(&mut screen, setup, since);
         if screen.long_press() && !is_held(&screen.app) {
             info!("long press: WiFi setup");
             screen.app.global::<Nav>().invoke_show_wifi();
@@ -121,7 +132,10 @@ fn run(mut screen: Screen, setup: &Setup, inbox: &Receiver<Event>) -> ! {
             // The next one can still be on its way when the user looks at the chats.
             screen.hide_videos();
         }
-        sleep = screen.update();
+        pause = match asleep {
+            true => sleeper.rest(&screen),
+            false => screen.update(),
+        };
         if memory_logged.elapsed() > LOG_MEMORY {
             memory_logged = Instant::now();
             log_memory();
@@ -131,6 +145,8 @@ fn run(mut screen: Screen, setup: &Setup, inbox: &Receiver<Event>) -> ! {
 
 fn handle(event: Event, screen: &mut Screen, setup: &Setup) {
     match event {
+        Event::Button => setup.ui.press_button(),
+        Event::Touch(_) if setup.ui.is_asleep() => {}
         Event::Touch(point) => screen.touch(point),
         Event::Wifi(event) => setup.show(&screen.app, event),
         Event::Matrix(update) => setup.ui.update(update),
@@ -139,7 +155,10 @@ fn handle(event: Event, screen: &mut Screen, setup: &Setup) {
         Event::Code(text) => setup.codes.read(&screen.app, &text),
         #[cfg(feature = "remote")]
         Event::Shot(to) => {
+            use board::display::{PANEL_H, PANEL_W};
             let pixels = screen.display.front_buffer();
+            let dark = vec![0; PANEL_W * PANEL_H];
+            let pixels = pixels.unwrap_or(&dark);
             let _ = to.send(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
         }
     }

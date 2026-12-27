@@ -11,6 +11,7 @@
 use core::ffi::{c_char, c_void};
 use p4m_core::channel::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
@@ -43,6 +44,9 @@ pub enum Command {
     Join(WifiLogin),
     /// The user left the setup: go back to the stored network.
     Close,
+    /// The radio may sleep between the beacons of the router. That costs 100 ms and more
+    /// for each packet that arrives.
+    SavePower(bool),
     /// Be without a network for this long.
     #[cfg(feature = "remote")]
     Interrupt(Duration),
@@ -71,6 +75,13 @@ enum Message {
     Disconnected(u16),
     /// A phone has joined the setup network or looks at its page.
     SetupUsed,
+}
+
+/// There is an address, and nothing about the connection is going on.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_connected() -> bool {
+    CONNECTED.load(Ordering::Relaxed)
 }
 
 static MESSAGES: OnceLock<Sender<Message>> = OnceLock::new();
@@ -176,7 +187,7 @@ impl Task {
             "WiFi mode",
         )?;
         driver.start()?;
-        // The board has a power supply, and power saving costs 100 ms per packet.
+        // Power saving costs 100 ms per packet.
         let _ = check(
             unsafe { esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) },
             "WiFi power saving",
@@ -245,6 +256,13 @@ impl Task {
                     self.join(login, true);
                 }
             }
+            Message::Command(Command::SavePower(on)) => {
+                let how = match on {
+                    true => wifi_ps_type_t_WIFI_PS_MAX_MODEM,
+                    false => wifi_ps_type_t_WIFI_PS_NONE,
+                };
+                let _ = check(unsafe { esp_wifi_set_ps(how) }, "WiFi power saving");
+            }
             #[cfg(feature = "remote")]
             Message::Command(Command::Interrupt(time)) => {
                 self.disconnect();
@@ -255,6 +273,7 @@ impl Task {
                 let ssid = self.login.as_ref().map_or("", |l| &l.ssid).to_string();
                 info!("connected to {ssid}, address {ip}");
                 self.connected = true;
+                CONNECTED.store(true, Ordering::Relaxed);
                 if !self.proven
                     && let Some(login) = &self.login
                 {
@@ -338,6 +357,7 @@ impl Task {
 
     fn disconnect(&mut self) {
         self.connected = false;
+        CONNECTED.store(false, Ordering::Relaxed);
         self.attempt_since = None;
         self.retry_at = None;
         self.ignore_disconnect_until = Instant::now() + Duration::from_millis(1500);

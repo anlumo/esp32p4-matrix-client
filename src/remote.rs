@@ -2,10 +2,10 @@
 //! pictures back, so that the screens can be tested without a finger.
 //!
 //! Commands are lines, on the serial console or on TCP port 4211:
-//! `tap X Y`, `down X Y`, `up`, and only on TCP `shot`, which answers with the
-//! 720x1280 RGB565 pixels of the glass. `get URL` and `echo URL` (a websocket) test the
-//! network. `audio ...` is in src/remote/sound.rs, `call ...` in src/remote/calls.rs,
-//! `video ...` in src/remote/video.rs.
+//! `tap X Y`, `down X Y`, `up`, `button` (the one for the sleep), and only on TCP `shot`,
+//! which answers with the 720x1280 RGB565 pixels of the glass. `get URL` and `echo URL` (a
+//! websocket) test the network. `audio ...` is in src/remote/sound.rs, `call ...` in
+//! src/remote/calls.rs, `video ...` in src/remote/video.rs.
 //!
 //! The camera, only on TCP; it is off again when the connection ends:
 //! - `camera photo WIDTH`: a line of text, then the pixels of YUV 4:2:0 (board/camera.rs)
@@ -483,6 +483,9 @@ fn command(line: &str, events: &Sender<Event>) {
         }
         ("down", Some(x), Some(y)) => {
             let _ = events.send(Event::Touch(Some((x, y))));
+        }
+        ("button", ..) => {
+            let _ = events.send(Event::Button);
         }
         ("up", ..) => {
             let _ = events.send(Event::Touch(None));

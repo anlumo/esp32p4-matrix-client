@@ -21,6 +21,8 @@ pub struct Allowed {
     pub sound: bool,
     /// Show a page of its own, whatever the user is doing.
     pub screen: bool,
+    /// Switch a sleeping display on (`sleep.rs`).
+    pub wake: bool,
 }
 
 /// Ask again while something goes on, for example before each ring: the user can
@@ -30,19 +32,23 @@ pub fn allowed(cause: Cause, do_not_disturb: bool) -> Allowed {
         Cause::IncomingCall => Allowed {
             sound: !do_not_disturb,
             screen: !do_not_disturb,
+            wake: !do_not_disturb,
         },
         Cause::Message => Allowed {
             sound: !do_not_disturb,
             screen: false,
+            wake: !do_not_disturb,
         },
         // The user's own doing.
         Cause::JoinedCall => Allowed {
             sound: true,
             screen: true,
+            wake: true,
         },
         Cause::VolumeTest => Allowed {
             sound: true,
             screen: false,
+            wake: false,
         },
     }
 }

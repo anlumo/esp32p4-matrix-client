@@ -130,6 +130,8 @@ pub struct Client {
     forgotten: AtomicBool,
     pub(crate) trust: TrustState,
     pub(crate) signals: Signals,
+    /// See [`Self::take_news`].
+    news: AtomicBool,
 }
 
 pub(crate) fn internal(e: impl std::fmt::Display) -> Error {
@@ -229,6 +231,7 @@ impl Client {
             forgotten: Default::default(),
             trust: Default::default(),
             signals: Default::default(),
+            news: Default::default(),
         })
     }
 
@@ -353,6 +356,13 @@ impl Client {
         Ok(changed.into_iter().collect())
     }
 
+    /// Whether somebody else has written since the last time, in a room that the user
+    /// wants to hear of, and the user has not read it elsewhere. Not what was there at the
+    /// start.
+    pub fn take_news(&self) -> bool {
+        self.news.swap(false, Ordering::Relaxed)
+    }
+
     /// News of a joined room.
     fn take_in(&self, id: &RoomId, news: sync_events::JoinedRoom) {
         // Decrypting takes time, and the screens want to read the rooms.
@@ -374,6 +384,8 @@ impl Client {
         self.forget_unsent(ours.map(|transaction| outbox(id) + transaction));
 
         let mut rooms = self.rooms.lock().unwrap();
+        // Not the messages from before we joined.
+        let mut is_news = rooms.get(id).is_some_and(|room| !room.invited);
         let known = rooms.contains_key(id);
         let room = rooms.entry(id.to_owned()).or_default();
         if !known {
@@ -396,12 +408,16 @@ impl Client {
             room.start_over();
             room.older = news.timeline.prev_batch;
         }
+        // The server counts by the user's rules: nothing in muted rooms, for example.
+        is_news &= room.unread > 0;
         for (event, original) in timeline {
             if is_final && event.state_key.is_some() {
                 continue;
             }
             self.signals.keep(id, &event);
-            room.add_new(&event);
+            if room.add_new(&event) && is_news && event.sender != self.user.as_str() {
+                self.news.store(true, Ordering::Relaxed);
+            }
             if let Some(original) = original {
                 room.keep_encrypted(&event.event_id, original);
             }

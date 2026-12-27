@@ -45,6 +45,8 @@ const LONG_PRESS_RANGE: f32 = 24.0;
 /// with it. On its own it would have the large picture scaled again each time.
 const VIDEO_MOVES: Duration = Duration::from_millis(100);
 
+const SHORTEST_REST: Duration = Duration::from_millis(200);
+
 /// New pictures of somebody else that got onto the glass, for tests.
 pub static VIDEO_PICTURES: AtomicU32 = AtomicU32::new(0);
 
@@ -208,6 +210,21 @@ impl Screen {
             self.resting.set(None);
         }
         done
+    }
+
+    /// Draw everything into new framebuffers, after a sleep.
+    pub fn redraw(&mut self) {
+        self.uncovered = true;
+        self.window.request_redraw();
+        self.update();
+    }
+
+    /// Instead of [`Self::update`] while the display is dark: only the timers run on.
+    pub fn rest(&self) -> Duration {
+        update_timers_and_animations();
+        // Nobody sees what is animated.
+        let next = duration_until_next_timer_update().unwrap_or(Duration::MAX);
+        next.max(SHORTEST_REST)
     }
 
     /// Bring the glass up to date. Returns how long the loop may sleep.

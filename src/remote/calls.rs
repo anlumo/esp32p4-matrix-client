@@ -17,6 +17,8 @@
 //!   last 10 s went
 //! - `load`: how busy the tasks were since the last time. It holds up everything for a
 //!   moment, so ask before and after a measurement.
+//! - `power`: voltage at the connector for the battery, temperature of the chip, its clock,
+//!   and `wifi_ps_type_t`
 //! - `threads`: bytes of internal memory that 50 threads leave behind
 //! - `profile CORE SECONDS`: for tools/profile.py
 //!
@@ -191,6 +193,17 @@ pub fn command(line: &str, matrix: &Matrix, to: &mut impl Write) -> io::Result<(
             let now = Load::now();
             let last = LAST.lock().unwrap().replace(Load::now());
             last.map_or("ok".into(), |last| now.since(&last)) + "\n"
+        }
+        "power" => {
+            use crate::board::{clock, power};
+            let mut how = 0;
+            unsafe { esp_idf_svc::sys::esp_wifi_get_ps(&mut how) };
+            format!(
+                "battery {:?} mV, chip {:?} °C, {} MHz, WiFi power saving {how}\n",
+                power::battery().map_err(|e| e.code()),
+                power::temperature().map_err(|e| e.code()),
+                clock::clock()
+            )
         }
         _ => p4m_app::commands::command(matrix, line),
     };

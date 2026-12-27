@@ -2,6 +2,7 @@
 //! drawing never costs a tap.
 
 use p4m_core::channel::Sender;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::EspError;
@@ -86,11 +87,35 @@ pub fn start(events: Sender<Event>) -> Result<(), EspError> {
     Ok(())
 }
 
+/// Nobody may touch the dark display. The controller itself goes on: there is no way to
+/// find out without a finger whether it has woken up again.
+static PAUSED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+pub fn pause(on: bool) {
+    *PAUSED.0.lock().unwrap() = on;
+    PAUSED.1.notify_all();
+}
+
+/// Returns whether there was a pause.
+fn wait_for_the_end_of_the_pause() -> bool {
+    let mut paused = PAUSED.0.lock().unwrap();
+    let was_paused = *paused;
+    while *paused {
+        paused = PAUSED.1.wait(paused).unwrap();
+    }
+    was_paused
+}
+
 fn run(touch: Gt911, events: Sender<Event>) {
     let mut touched: Option<Instant> = None;
     let mut last = None;
     let mut errors = 0_u32;
     loop {
+        if wait_for_the_end_of_the_pause() {
+            (touched, last) = (None, None);
+            // Its last report is from the time of the pause.
+            let _ = touch.clear();
+        }
         let report = touch.poll().unwrap_or_else(|e| {
             errors += 1;
             if errors % 100 == 1 {

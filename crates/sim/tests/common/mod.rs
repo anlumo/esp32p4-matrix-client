@@ -33,7 +33,27 @@ impl Device {
             if let Ok(update) = self.updates.recv_timeout(Duration::from_millis(20)) {
                 self.ui.update(update);
             }
+            self.step();
+        }
+    }
+
+    /// Like the firmware, which draws nothing during the sleep.
+    fn step(&mut self) {
+        if self.ui.is_asleep() {
+            p4m_ui::slint::platform::update_timers_and_animations();
+        } else {
             self.sim.update();
+        }
+    }
+
+    /// Take in what comes for so long.
+    pub fn run(&mut self, time: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            if let Ok(update) = self.updates.recv_timeout(Duration::from_millis(20)) {
+                self.ui.update(update);
+            }
+            self.step();
         }
     }
 }
