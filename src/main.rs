@@ -10,6 +10,7 @@ mod codes;
 mod http;
 mod matrix;
 mod menu;
+mod nap;
 mod net;
 mod portal;
 #[cfg(feature = "remote")]
@@ -93,6 +94,8 @@ fn main() {
         error!("no touch: {e}");
     }
     sleep::start_button(events.clone());
+    // While the chip naps, the backlight stays off and the ESP32-C6 on.
+    unsafe { esp_sleep_enable_gpio_switch(false) };
     #[cfg(feature = "remote")]
     remote::start_console(events.clone());
     let matrix = matrix::start(device_name(), events.clone()).expect("open the storage");
@@ -130,7 +133,7 @@ fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver
             screen.hide_videos();
         }
         pause = match asleep {
-            true => screen.rest(),
+            true => sleeper.rest(&screen),
             false => screen.update(),
         };
         if memory_logged.elapsed() > LOG_MEMORY {

@@ -191,7 +191,7 @@ def sleep_for(anna, display, log, seconds):
 def message(anna, log, chat, text):
     since, start = len(log.lines), time.time()
     anna.js(WRITE, [chat, text])
-    at, line = log.wait(AWAKE, since)
+    at, line = log.wait(AWAKE, since, 60)
     return (at - start) * 1000, milliseconds(line)
 
 

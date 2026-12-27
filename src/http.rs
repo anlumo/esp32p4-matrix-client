@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use esp_idf_svc::sys::*;
 use http::{Method, Request, Response, Uri};
 use log::{debug, info};
-use p4m_client::api::{CERTIFICATE, Http};
+use p4m_client::api::{CERTIFICATE, Http, TIMEOUT};
 
 use crate::clock;
+use crate::nap::Awake;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IDLE: usize = 3;
@@ -48,6 +49,8 @@ impl Http for EspHttp {
         request: Request<Vec<u8>>,
         timeout: Duration,
     ) -> Result<Response<Vec<u8>>, String> {
+        // Only the sync takes longer: it waits until something happens.
+        let _awake = (timeout <= TIMEOUT).then(Awake::new);
         let mut request = request;
         for _ in 0..=MAX_REDIRECTS {
             let (response, target) = self.send_once(&request, timeout)?;

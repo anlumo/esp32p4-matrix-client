@@ -2,6 +2,7 @@
 //! and ends is decided in `crates/core/src/sleep.rs`.
 
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::sys::*;
@@ -16,6 +17,7 @@ use crate::board::audio::Silence;
 use crate::board::clock::{FULL, SLOW, set_clock};
 use crate::board::display::set_backlight;
 use crate::board::{check, touch};
+use crate::nap::Naps;
 use crate::screen::Screen;
 use crate::setup::Setup;
 use crate::wifi::{Command, Wifi};
@@ -57,6 +59,7 @@ fn watch(events: &Sender<Event>) -> Result<(), EspError> {
             check(rc, "interrupts of the pins")?;
         }
         let task = xTaskGetCurrentTaskHandle();
+        TASK.store(task as usize, Ordering::Relaxed);
         check(
             gpio_isr_handler_add(BUTTON, Some(on_change), task.cast()),
             "interrupt of the button",
@@ -65,7 +68,7 @@ fn watch(events: &Sender<Event>) -> Result<(), EspError> {
     let start = Instant::now();
     let mut button = Button::default();
     loop {
-        let down = unsafe { gpio_get_level(BUTTON) } == 0;
+        let down = is_pressed();
         if button.step(down, start.elapsed()) && events.send(Event::Button).is_err() {
             return Ok(());
         }
@@ -77,11 +80,40 @@ fn watch(events: &Sender<Event>) -> Result<(), EspError> {
     }
 }
 
+/// Somebody holds the button.
+pub fn is_pressed() -> bool {
+    unsafe { gpio_get_level(BUTTON) == 0 }
+}
+
+/// The task of the button, once it runs.
+static TASK: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the button ends a nap. Only the level of the pin can do that, and meanwhile there
+/// are no interrupts for its changes.
+pub fn let_button_wake(on: bool) {
+    unsafe {
+        if on {
+            gpio_intr_disable(BUTTON);
+            gpio_wakeup_enable(BUTTON, gpio_int_type_t_GPIO_INTR_LOW_LEVEL);
+            esp_sleep_enable_gpio_wakeup();
+            return;
+        }
+        gpio_wakeup_disable(BUTTON);
+        gpio_set_intr_type(BUTTON, gpio_int_type_t_GPIO_INTR_ANYEDGE);
+        gpio_intr_enable(BUTTON);
+        let task = TASK.load(Ordering::Relaxed) as TaskHandle_t;
+        if is_pressed() && !task.is_null() {
+            xTaskGenericNotify(task, 0, 0, eNotifyAction_eIncrement, core::ptr::null_mut());
+        }
+    }
+}
+
 /// Switches the parts of the board off and on.
 pub struct Sleeper {
     asleep: bool,
     wifi: Wifi,
     silence: Option<Silence>,
+    naps: Naps,
 }
 
 impl Sleeper {
@@ -90,6 +122,7 @@ impl Sleeper {
             asleep: false,
             wifi,
             silence: None,
+            naps: Naps::new(),
         }
     }
 
@@ -110,6 +143,11 @@ impl Sleeper {
         asleep
     }
 
+    /// While it sleeps, instead of drawing. Returns how long the main loop may wait.
+    pub fn rest(&mut self, screen: &Screen) -> Duration {
+        screen.rest().min(self.naps.rest())
+    }
+
     fn fall_asleep(&mut self, screen: &mut Screen) {
         // A finger on the glass would be there forever.
         screen.touch(None);
@@ -124,6 +162,7 @@ impl Sleeper {
         self.silence = Silence::begin();
         self.wifi.send(Command::SavePower(true));
         set_clock(SLOW);
+        self.naps = Naps::new();
     }
 
     fn wake_up(&mut self, screen: &mut Screen) {
