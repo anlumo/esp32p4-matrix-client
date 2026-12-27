@@ -157,10 +157,10 @@ fn handle(event: Event, screen: &mut Screen, setup: &Setup) {
         #[cfg(feature = "remote")]
         Event::Shot(to) => {
             use board::display::{PANEL_H, PANEL_W};
-            let pixels = screen.display.front_buffer();
-            let dark = vec![0; PANEL_W * PANEL_H];
-            let pixels = pixels.unwrap_or(&dark);
-            let _ = to.send(pixels.iter().flat_map(|p| p.to_le_bytes()).collect());
+            let _ = to.send(match screen.display.front_buffer() {
+                Some(pixels) => pixels.iter().flat_map(|p| p.to_le_bytes()).collect(),
+                None => vec![0; 2 * PANEL_W * PANEL_H],
+            });
         }
     }
 }

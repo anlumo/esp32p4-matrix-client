@@ -56,6 +56,20 @@ struct Stats {
     frames: u32,
     drawing: Duration,
     slowest: Duration,
+    /// How often Slint drew something, how long that took, and the size of the last part.
+    slint: (u32, Duration, (u32, u32)),
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            drawing: Duration::ZERO,
+            slowest: Duration::ZERO,
+            slint: Default::default(),
+        }
+    }
 }
 
 pub struct Screen {
@@ -76,6 +90,8 @@ pub struct Screen {
     ppa: Option<Ppa>,
     /// There is a new picture of one of them.
     moved: bool,
+    /// One of them is in a buffer.
+    painted: bool,
     /// What Slint changed last is only in one of the two buffers.
     behind: bool,
     /// One of them is gone. Slint does not know what was below it.
@@ -117,14 +133,10 @@ impl Screen {
             shared_is_new: false,
             ppa: None,
             moved: false,
+            painted: false,
             behind: true,
             uncovered: false,
-            stats: Stats {
-                since: Instant::now(),
-                frames: 0,
-                drawing: Duration::ZERO,
-                slowest: Duration::ZERO,
-            },
+            stats: Stats::new(),
         }
     }
 
@@ -170,10 +182,10 @@ impl Screen {
     /// The next picture of the camera, or none any more.
     pub fn set_preview(&mut self, picture: Option<Picture>) {
         self.need_ppa(picture.is_some());
-        self.uncovered |= picture.is_none() && self.preview.is_some();
+        self.uncovered |= picture.is_none() && self.preview.is_some() && self.painted;
         let along = self.shared.is_some() && self.shared_since.elapsed() < VIDEO_MOVES;
         self.moved |= !along;
-        if picture.is_none() {
+        if self.uncovered {
             self.window.request_redraw();
         }
         self.preview = picture;
@@ -182,7 +194,8 @@ impl Screen {
     /// The next picture of somebody else, or none any more.
     pub fn set_shared(&mut self, picture: Option<Arc<Shared>>) {
         let area = |picture: &Option<Arc<Shared>>| picture.as_ref().map(|p| p.covers);
-        self.uncovered |= self.shared.is_some() && area(&self.shared) != area(&picture);
+        self.uncovered |=
+            self.shared.is_some() && self.painted && area(&self.shared) != area(&picture);
         self.need_ppa(picture.is_some());
         self.shared_is_new = picture.is_some();
         self.shared = picture;
@@ -193,7 +206,13 @@ impl Screen {
         }
     }
 
+    /// They keep coming while the call is small, 15 times per second. Those that never got
+    /// onto the glass cover nothing, so nothing has to be drawn when they go.
     pub fn hide_videos(&mut self) {
+        if !self.painted && (self.preview.is_some() || self.shared.is_some()) {
+            (self.preview, self.shared) = (None, None);
+            (self.moved, self.shared_is_new) = (false, false);
+        }
         if self.preview.is_some() {
             self.set_preview(None);
         }
@@ -293,17 +312,18 @@ impl Screen {
         self.display.paint(ppa, shared, preview, &(0..0));
         *drawing = start.elapsed();
         self.display.show(0..1);
+        self.painted = true;
         true
     }
 
     /// What Slint wants to change, and the videos on top. Returns whether it was anything.
     fn render(&mut self, drawing: &mut Duration) -> bool {
-        let display = &mut self.display;
+        let (display, slint) = (&mut self.display, &mut self.stats.slint);
         let (shared, preview) = (self.shared.as_deref(), self.preview.as_ref());
         let videos = shared.is_some() || preview.is_some();
         let ppa = self.ppa.as_ref().filter(|_| videos);
         let uncovered = core::mem::take(&mut self.uncovered);
-        self.window.clone().draw_if_needed(|renderer| {
+        let drawn = self.window.clone().draw_if_needed(|renderer| {
             // Has to match `to_picture` in board/touch.rs (tested with
             // `cargo test -p p4m-sim`).
             renderer.set_rendering_rotation(RenderingRotation::Rotate270);
@@ -323,6 +343,9 @@ impl Screen {
             };
             let region = renderer.render(pixels, PANEL_W);
             let (top, size) = (region.bounding_box_origin(), region.bounding_box_size());
+            slint.0 += 1;
+            slint.1 += start.elapsed();
+            slint.2 = (size.width, size.height);
             let mut lines = top.y as usize..(top.y as usize + size.height as usize).min(PANEL_H);
             // Always, because the other buffer has older pictures there.
             if let Some(ppa) = ppa {
@@ -334,7 +357,11 @@ impl Screen {
             if !lines.is_empty() {
                 display.show(lines);
             }
-        })
+        });
+        if drawn {
+            self.painted = videos;
+        }
+        drawn
     }
 
     fn count(&mut self, drawing: Duration) {
@@ -344,19 +371,17 @@ impl Screen {
         stats.slowest = stats.slowest.max(drawing);
         let period = stats.since.elapsed();
         if period > Duration::from_secs(5) {
+            let (times, slint, part) = stats.slint;
             info!(
-                "drew {} pictures in {:.1} s, {:.1} ms on average, {:.1} ms at most",
+                "drew {} pictures in {:.1} s, {:.1} ms on average, {:.1} ms at most; \
+                 Slint {times} times, {:.1} ms on average, the last part {part:?}",
                 stats.frames,
                 period.as_secs_f32(),
                 stats.drawing.as_secs_f32() * 1000.0 / stats.frames as f32,
-                stats.slowest.as_secs_f32() * 1000.0
+                stats.slowest.as_secs_f32() * 1000.0,
+                slint.as_secs_f32() * 1000.0 / times.max(1) as f32
             );
-            *stats = Stats {
-                since: Instant::now(),
-                frames: 0,
-                drawing: Duration::ZERO,
-                slowest: Duration::ZERO,
-            };
+            *stats = Stats::new();
         }
     }
 }
