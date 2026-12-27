@@ -94,6 +94,13 @@ export global Volume {
     callback keep-microphone(percent: int);
 }
 
+// When the display goes dark by itself.
+export global AutoSleep {
+    // Without any use; 0 is never.
+    in-out property <int> minutes: 5;
+    callback keep(minutes: int);
+}
+
 // One setting with a slider.
 component Level inherits HorizontalLayout {
     in property <string> label;
@@ -133,6 +140,44 @@ component Level inherits HorizontalLayout {
         color: Theme.muted;
         horizontal-alignment: right;
         vertical-alignment: center;
+    }
+}
+
+component SleepChoice inherits VerticalLayout {
+    padding-top: 12px;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 24px;
+        Text {
+            // The rest starts where the sliders do.
+            width: 160px;
+            text: "Ruhezustand";
+            font-size: Theme.body;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            for minutes in [1, 2, 5, 10, 30, 60, 0]: Button {
+                // The same for all, whatever the text.
+                width: 81px;
+                text: minutes == 0 ? "Nie" : minutes + " min";
+                kind: AutoSleep.minutes == minutes ? ButtonKind.primary : ButtonKind.normal;
+                clicked => {
+                    AutoSleep.minutes = minutes;
+                    AutoSleep.keep(minutes);
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 184px;
+        Text {
+            text: "So lange ohne Berührung und ohne Anruf, dann geht das Display aus. Die Taste BOOT schaltet es wieder ein.";
+            font-size: Theme.small;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
     }
 }
 
@@ -614,6 +659,7 @@ export component ChatView inherits Rectangle {
                     on <=> DoNotDisturb.on;
                     switched(on) => { DoNotDisturb.keep(on); }
                 }
+                SleepChoice { }
             }
             if sure: Text {
                 text: "Beim Abmelden löscht das Gerät seine Schlüssel. Verschlüsselte Nachrichten, die kein anderes deiner Geräte lesen kann, sind dann verloren.";

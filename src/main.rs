@@ -122,6 +122,7 @@ fn run(mut screen: Screen, setup: &Setup, mut sleeper: Sleeper, inbox: &Receiver
         while let Ok(event) = inbox.try_recv() {
             handle(event, &mut screen, setup);
         }
+        setup.ui.idle(setup.keeps_awake(&screen), Instant::now());
         let asleep = sleeper.follow(&mut screen, setup, since);
         if screen.long_press() && !is_held(&screen.app) {
             info!("long press: WiFi setup");

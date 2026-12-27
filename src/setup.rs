@@ -10,6 +10,7 @@ use p4m_ui::slint::{ComponentHandle, ModelRc, VecModel};
 use p4m_ui::{App, Nav, Network, Page, Wifi as WifiPage, WifiStep};
 
 use crate::codes::CodePage;
+use crate::screen::Screen;
 use crate::settings::WifiLogin;
 use crate::wifi::{Command, Wifi, WifiEvent};
 use crate::{Event, clock};
@@ -47,6 +48,13 @@ impl Setup {
             #[cfg(feature = "remote")]
             events,
         }
+    }
+
+    /// Somebody uses the display: a finger is on it, a phone is in front of the camera, or
+    /// looks at the page of the setup network. The last two end by themselves.
+    pub fn keeps_awake(&self, screen: &Screen) -> bool {
+        let wifi = screen.app.global::<WifiPage>();
+        screen.is_touched() || wifi.get_step() == WifiStep::Code || !wifi.get_setup_ap().is_empty()
     }
 
     pub fn show(&self, app: &App, event: WifiEvent) {
