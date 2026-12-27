@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::info;
 use p4m_client::client::{Client, RoomInfo};
@@ -14,8 +14,8 @@ use p4m_core::sleep::Sleep;
 use p4m_core::{clock, sas};
 use p4m_ui::slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
 use p4m_ui::{
-    App, Call, CallStep, Chat, DoNotDisturb, Login, MessageRow, Nav, Page, People, Person, Picture,
-    RoomRow, TrustLevel, Verify, VerifyStep, Viewer,
+    App, AutoSleep, Call, CallStep, Chat, DoNotDisturb, Login, MessageRow, Nav, Page, People,
+    Person, Picture, RoomRow, TrustLevel, Verify, VerifyStep, Viewer,
 };
 use ruma::{OwnedRoomId, RoomId};
 
@@ -54,6 +54,7 @@ pub struct Ui {
     call: Rc<CallUi>,
     pictures: Rc<PictureUi>,
     sleep: Cell<Sleep>,
+    start: Instant,
 }
 
 impl Ui {
@@ -72,6 +73,7 @@ impl Ui {
             read: Default::default(),
             failure: Default::default(),
             sleep: Default::default(),
+            start: Instant::now(),
         });
         app.global::<Nav>().on_show_wifi(show_wifi);
 
@@ -261,19 +263,42 @@ impl Ui {
 
     /// The button for the sleep.
     pub fn press_button(&self) {
-        let step = self.app().global::<Call>().get_step();
         let mut sleep = self.sleep.get();
-        sleep.press(!matches!(step, CallStep::None | CallStep::Over));
+        sleep.press(self.in_call(), self.start.elapsed());
         self.sleep.set(sleep);
         self.catch_up();
+    }
+
+    /// There is a call on the screen, or it rings.
+    fn in_call(&self) -> bool {
+        let step = self.app().global::<Call>().get_step();
+        !matches!(step, CallStep::None | CallStep::Over)
+    }
+
+    /// To be called all the time: it falls asleep when nobody has used it for as long as
+    /// the menu says. `in_use`: somebody does so now.
+    pub fn idle(&self, in_use: bool, now: Instant) {
+        let now = now - self.start;
+        let mut sleep = self.sleep.get();
+        if in_use || self.in_call() {
+            sleep.keep_awake(now);
+        } else {
+            let minutes = self.app().global::<AutoSleep>().get_minutes() as u64;
+            let limit = (minutes > 0).then(|| Duration::from_secs(60 * minutes));
+            if sleep.idle(limit, now) {
+                info!("nobody has used it for {minutes} min");
+            }
+        }
+        self.sleep.set(sleep);
     }
 
     fn wake(&self, cause: Cause) {
         let quiet = self.app().global::<DoNotDisturb>().get_on();
         let mut sleep = self.sleep.get();
-        if sleep.wake(cause, quiet) {
+        let wakes = sleep.wake(cause, quiet, self.start.elapsed());
+        self.sleep.set(sleep);
+        if wakes {
             info!("{cause:?} ends the sleep");
-            self.sleep.set(sleep);
             self.catch_up();
         }
     }

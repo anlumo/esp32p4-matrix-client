@@ -1,5 +1,6 @@
 //! Sleeping: the display is dark until somebody writes or calls, or the button is
-//! pressed again.
+//! pressed again. It begins with the button, or when nobody has used the display for
+//! some minutes.
 
 use std::time::Duration;
 
@@ -48,6 +49,8 @@ impl Button {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sleep {
     asleep: bool,
+    /// When the display was last of use to somebody.
+    used: Duration,
 }
 
 impl Sleep {
@@ -56,15 +59,32 @@ impl Sleep {
     }
 
     /// `call`: there is a call on the screen, or it rings.
-    pub fn press(&mut self, call: bool) {
+    pub fn press(&mut self, call: bool, now: Duration) {
         self.asleep = !self.asleep && !call;
+        self.used = now;
     }
 
-    /// Something happened. True if that ends the sleep.
-    pub fn wake(&mut self, cause: Cause, do_not_disturb: bool) -> bool {
-        let wakes = self.asleep && allowed(cause, do_not_disturb).wake;
-        self.asleep &= !wakes;
-        wakes
+    /// Somebody touches the display, or there is a call.
+    pub fn keep_awake(&mut self, now: Duration) {
+        self.used = now;
+    }
+
+    /// True if it falls asleep, because nobody has used it for so long. `None` is never.
+    pub fn idle(&mut self, limit: Option<Duration>, now: Duration) -> bool {
+        let is_over = limit.is_some_and(|limit| now.saturating_sub(self.used) >= limit);
+        let tired = !self.asleep && is_over;
+        self.asleep |= tired;
+        tired
+    }
+
+    /// Something happened. True if that ends the sleep. If it is awake, it stays so for the
+    /// whole time again: a message right before the end would be overlooked in the dark.
+    pub fn wake(&mut self, cause: Cause, do_not_disturb: bool, now: Duration) -> bool {
+        if !allowed(cause, do_not_disturb).wake {
+            return false;
+        }
+        self.used = now;
+        core::mem::take(&mut self.asleep)
     }
 }
 
@@ -107,18 +127,20 @@ mod tests {
         assert!(button.step(false, Duration::from_millis(1100)));
     }
 
+    const NOW: Duration = Duration::from_secs(1000);
+
     #[test]
     fn the_button_does_nothing_in_a_call() {
         let mut sleep = Sleep::default();
-        sleep.press(true);
+        sleep.press(true, NOW);
         assert!(!sleep.is_asleep());
-        sleep.press(false);
+        sleep.press(false, NOW);
         assert!(sleep.is_asleep());
-        sleep.press(false);
+        sleep.press(false, NOW);
         assert!(!sleep.is_asleep());
         // Whatever goes on, a dark display can always be switched on.
-        sleep.press(false);
-        sleep.press(true);
+        sleep.press(false, NOW);
+        sleep.press(true, NOW);
         assert!(!sleep.is_asleep());
     }
 
@@ -126,12 +148,52 @@ mod tests {
     fn messages_and_calls_wake_it_unless_they_disturb() {
         for cause in [Cause::Message, Cause::IncomingCall] {
             let mut sleep = Sleep::default();
-            assert!(!sleep.wake(cause, false), "it is awake");
-            sleep.press(false);
-            assert!(!sleep.wake(cause, true));
+            assert!(!sleep.wake(cause, false, NOW), "it is awake");
+            sleep.press(false, NOW);
+            assert!(!sleep.wake(cause, true, NOW));
             assert!(sleep.is_asleep());
-            assert!(sleep.wake(cause, false));
+            assert!(sleep.wake(cause, false, NOW));
             assert!(!sleep.is_asleep());
         }
+    }
+
+    #[test]
+    fn it_falls_asleep_when_nobody_uses_it() {
+        let limit = Some(Duration::from_secs(300));
+        let at = Duration::from_secs;
+        let mut sleep = Sleep::default();
+        assert!(!sleep.idle(limit, at(299)));
+        // The clock starts again with a touch or a call.
+        sleep.keep_awake(at(299));
+        assert!(!sleep.idle(limit, at(598)));
+        assert!(sleep.idle(limit, at(599)));
+        assert!(sleep.is_asleep());
+        assert!(!sleep.idle(limit, at(5000)), "it sleeps already");
+        // Awake again, it has the whole time.
+        sleep.press(false, at(5000));
+        assert!(!sleep.idle(limit, at(5299)));
+        assert!(sleep.idle(limit, at(5300)));
+        assert!(sleep.wake(Cause::Message, false, at(9000)));
+        assert!(!sleep.idle(limit, at(9299)));
+        // A shorter time counts from the last use as well.
+        assert!(sleep.idle(Some(at(60)), at(9299)));
+    }
+
+    #[test]
+    fn never_is_never() {
+        let mut sleep = Sleep::default();
+        assert!(!sleep.idle(None, Duration::MAX));
+    }
+
+    #[test]
+    fn a_message_right_before_the_end_can_be_read() {
+        let limit = Some(Duration::from_secs(60));
+        let at = Duration::from_secs;
+        let mut sleep = Sleep::default();
+        assert!(!sleep.wake(Cause::Message, false, at(59)));
+        assert!(!sleep.idle(limit, at(118)));
+        // What may not wake it does not keep it awake.
+        assert!(!sleep.wake(Cause::Message, true, at(118)));
+        assert!(sleep.idle(limit, at(119)));
     }
 }

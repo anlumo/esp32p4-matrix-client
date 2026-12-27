@@ -6,13 +6,13 @@
 mod common;
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::calls::*;
 use common::{device_as, new_account, page, person, server, texts};
 use p4m_client::client::Client;
 use p4m_ui::slint::{ComponentHandle, Model};
-use p4m_ui::{CallStep, Chat, DoNotDisturb, Login, Page};
+use p4m_ui::{AutoSleep, CallStep, Chat, DoNotDisturb, Login, Page};
 use ruma::api::client::typing::create_typing_event::v3 as typing;
 use ruma::UserId;
 
@@ -133,8 +133,36 @@ fn sleep() {
     talk(&mut device, &peer);
     device.ui.press_button();
     assert!(!device.ui.is_asleep());
+    let ui = device.ui.clone();
+    let after = |minutes: u64| Instant::now() + Duration::from_secs(60 * minutes);
+    ui.idle(false, after(600));
+    assert!(!ui.is_asleep(), "not in a call");
     hang_up(&mut device);
     over(&mut device, &peer);
+
+    println!("--- Unused, it falls asleep by itself ---");
+    // The call seems to have ended in ten hours, so begin again.
+    ui.press_button();
+    ui.press_button();
+    ui.idle(false, after(4));
+    assert!(!ui.is_asleep());
+    ui.idle(true, after(4));
+    ui.idle(false, after(8));
+    assert!(!ui.is_asleep(), "somebody touched it");
+    ui.idle(false, after(10));
+    assert!(ui.is_asleep());
+    anna.send_text(&room, "bist du noch da?").unwrap();
+    device.wait("waking", |_| !ui.is_asleep());
+    assert_eq!(last(&device.sim), "bist du noch da?");
+    ui.idle(false, after(4));
+    assert!(!ui.is_asleep(), "time to read it");
+    device.sim.app.global::<AutoSleep>().set_minutes(0);
+    ui.idle(false, after(6000));
+    assert!(!ui.is_asleep(), "never");
+    device.sim.app.global::<AutoSleep>().set_minutes(1);
+    ui.idle(false, after(2));
+    assert!(ui.is_asleep());
+    ui.press_button();
 
     println!("--- A lost connection stays in the dark ---");
     device.ui.press_button();

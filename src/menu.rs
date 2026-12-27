@@ -1,10 +1,10 @@
-//! The sliders and the switch in the menu: what they change, and where it is kept.
+//! The settings in the menu: what they change, and where it is kept.
 
 use std::rc::Rc;
 
 use log::error;
 use p4m_ui::slint::ComponentHandle;
-use p4m_ui::{App, Backlight, DoNotDisturb, Volume};
+use p4m_ui::{App, AutoSleep, Backlight, DoNotDisturb, Volume};
 
 use crate::board::audio;
 use crate::board::display::set_backlight;
@@ -35,6 +35,10 @@ pub fn connect(app: &App) {
     quiet.set_on(settings.do_not_disturb());
     let to = settings.clone();
     quiet.on_keep(move |on| to.save_do_not_disturb(on));
+    let sleep = app.global::<AutoSleep>();
+    sleep.set_minutes(settings.auto_sleep().into());
+    let to = settings.clone();
+    sleep.on_keep(move |minutes| to.save_auto_sleep(minutes as u8));
     let to = settings.clone();
     backlight.on_keep(move |percent| to.save_brightness(percent as u32));
     let to = settings.clone();

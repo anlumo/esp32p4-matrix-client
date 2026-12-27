@@ -14,6 +14,7 @@ const BRIGHTNESS: &str = "bright";
 const SPEAKER: &str = "speaker";
 const MICROPHONE: &str = "microphone";
 const DO_NOT_DISTURB: &str = "dnd";
+const AUTO_SLEEP: &str = "auto_sleep";
 
 static PARTITION: OnceLock<EspDefaultNvsPartition> = OnceLock::new();
 
@@ -96,6 +97,18 @@ impl Settings {
 
     pub fn do_not_disturb(&self) -> bool {
         self.0.get_u8(DO_NOT_DISTURB).ok().flatten() == Some(1)
+    }
+
+    pub fn save_auto_sleep(&self, minutes: u8) {
+        match self.0.set_u8(AUTO_SLEEP, minutes) {
+            Ok(()) => info!("sleep after {minutes} min is stored"),
+            Err(e) => error!("saving {AUTO_SLEEP}: {e}"),
+        }
+    }
+
+    /// Minutes without any use until the display sleeps; 0 is never.
+    pub fn auto_sleep(&self) -> u8 {
+        self.0.get_u8(AUTO_SLEEP).ok().flatten().unwrap_or(5)
     }
 
     fn save_level(&self, name: &str, percent: u32) {

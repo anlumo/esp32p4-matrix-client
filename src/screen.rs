@@ -63,6 +63,8 @@ pub struct Screen {
     pub display: Display,
     window: Rc<MinimalSoftwareWindow>,
     pointer: Cell<Option<LogicalPosition>>,
+    /// A short tap can be over before anybody asks.
+    touched: Cell<bool>,
     /// Where and when a finger came down that has not moved since.
     resting: Cell<Option<(LogicalPosition, Instant)>>,
     /// Lies on top of what Slint draws.
@@ -107,6 +109,7 @@ impl Screen {
             display,
             window,
             pointer: Cell::new(None),
+            touched: Cell::new(false),
             resting: Cell::new(None),
             preview: None,
             shared: None,
@@ -128,6 +131,9 @@ impl Screen {
     /// A finger at a point of the picture, or none.
     pub fn touch(&self, point: Option<(u16, u16)>) {
         let button = PointerEventButton::Left;
+        if point.is_some() {
+            self.touched.set(true);
+        }
         match (point, self.pointer.get()) {
             (Some((x, y)), before) => {
                 let position = LogicalPosition::new(x.into(), y.into());
@@ -201,6 +207,11 @@ impl Screen {
             // An error is in the log.
             self.ppa = Ppa::new().ok();
         }
+    }
+
+    /// Since the last call, or now.
+    pub fn is_touched(&self) -> bool {
+        self.touched.take() || self.pointer.get().is_some()
     }
 
     /// True once per long press.
