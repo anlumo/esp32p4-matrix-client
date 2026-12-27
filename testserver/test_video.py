@@ -4,6 +4,9 @@ It runs a test build and is logged in to the test server.
 
   test_video.py <ip> long [minutes [element|board]]
                                    a call from each side or one, with measurements
+  test_video.py <ip> keyboard [minutes [closed|open|small|typing]]
+                                   the same with the on-screen keyboard closed, open when the
+                                   call comes, and with a small call without and with typing
   test_video.py <ip> faults        what can go wrong
   test_video.py <ip> many [count]  one call after the other, and the memory
   test_video.py <ip> group         three people, one of them speaks
@@ -23,11 +26,13 @@ import wave
 
 from calls import Caller
 from element import new_account, playwright
-from test_board import ECHO, PITCH, SPEAKER, Display, beeps, joined, ours, over, reconnect
+from test_board import (BACKSPACE, COMPOSER, ECHO, PITCH, SPEAKER, Display, beeps, joined, ours,
+                        over, reconnect)
 
 ACCEPT, ACCEPT_VIDEO = (640, 582), (910, 582)
 CAMERA, HANG_UP = (350, 630), (640, 630)
 SHRINK, BADGE = (1006, 46), (180, 38)
+FIRST_ROOM = (200, 118)
 PREVIEW = (1030, 92, 1030 + 180, 92 + 320)
 SIZE = (352, 640)
 
@@ -120,6 +125,10 @@ def main():
                     sides[side](anna, display, chat, user)
                     long_call(anna, display, minutes)
                     end(anna, display, chat)
+            elif what == "keyboard":
+                minutes = float(sys.argv[3]) if len(sys.argv) > 3 else 1
+                for case in sys.argv[4:] or ("closed", "open", "small", "typing"):
+                    keyboard(anna, display, chat, user, minutes, case)
             else:
                 {"faults": faults, "many": many, "upright": upright}[what](
                     anna, display, chat, user)
@@ -195,7 +204,43 @@ def smallest(found):
     return min(layers, key=lambda layer: layer["width"], default=None)
 
 
-def long_call(anna, display, minutes):
+def keyboard(anna, display, chat, user, minutes, case):
+    """Screenshots at the end of the small calls and after each one, to compare the text."""
+    print(f"--- keyboard: {case}", flush=True)
+    shot = os.path.join(tempfile.gettempdir(), "p4m-keyboard-" + case)
+    display.tap(FIRST_ROOM)
+    if case == "open":
+        display.tap(COMPOSER)
+        display.board.type("hallo")
+        anna.page.wait_for_timeout(1_000)
+        display.board.shot(shot + "-before.png")
+
+    def types():
+        until = time.time() + 30
+        while time.time() < until:
+            display.board.type("hallo")
+            for _ in range(5):
+                display.tap(BACKSPACE)
+            anna.page.wait_for_timeout(300)
+
+    element_calls(anna, display, chat, user)
+    small = case in ("small", "typing")
+    if small:
+        display.tap(SHRINK)
+        anna.page.wait_for_timeout(1_000)
+    if case == "typing":
+        display.tap(COMPOSER)
+    long_call(anna, display, minutes, types if case == "typing" else None)
+    if small:
+        display.board.shot(shot + ".png")
+        display.tap(BADGE)
+        anna.page.wait_for_timeout(1_000)
+    end(anna, display, chat)
+    anna.page.wait_for_timeout(1_000)
+    display.board.shot(shot + "-after.png")
+
+
+def long_call(anna, display, minutes, meanwhile=None):
     display.call("load")
     gaps = display.call("gaps").split(" ", 2)
     begin, sound = time.time(), ours(anna)
@@ -203,13 +248,15 @@ def long_call(anna, display, minutes):
     start = (time.time(), pictures(display))
     last, shown = first, start
     while time.time() - begin < minutes * 60:
-        anna.page.wait_for_timeout(30_000)
+        meanwhile() if meanwhile else anna.page.wait_for_timeout(30_000)
         count += 1
         now, seen = video(anna), (time.time(), pictures(display))
         a, b = last["in"], now["in"]
         seconds = (b["time"] - a["time"]) / 1000
         low, before = smallest(now), smallest(last)
-        sent = (low["encoded"] - before["encoded"]) * 1000 / (low["time"] - before["time"])
+        # Element sends nothing while the call is small here.
+        sent = (low["encoded"] - before["encoded"]) * 1000 / (low["time"] - before["time"]) \
+            if low and before else 0
         state = display.call("gaps").split(" ", 2)
         print(f"{time.time() - begin:4.0f} s: others {(seen[1] - shown[1]) / (seen[0] - shown[0]):.1f}/s"
               f" on the glass of {sent:.1f} sent; ours {(b['decoded'] - a['decoded']) / seconds:.1f}/s"
