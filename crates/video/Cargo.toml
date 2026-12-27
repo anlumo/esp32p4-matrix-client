@@ -3,6 +3,7 @@ name = "p4m-video"
 version = "0.1.0"
 edition = "2024"
 description = "Video of the others in a call without the hardware: VP8 to pictures"
+license = "AGPL-3.0-only"
 
 [dependencies]
 # Pure Rust, (MIT OR Apache-2.0) AND BSD-3-Clause: its NOTICE has to go along with the

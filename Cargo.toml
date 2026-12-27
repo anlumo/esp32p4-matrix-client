@@ -3,6 +3,7 @@ name = "esp32p4-matrix"
 version = "0.1.0"
 edition = "2024"
 description = "Matrix client for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7"
+license = "AGPL-3.0-only"
 
 # The crates that also run on the PC are a workspace of their own (crates/).
 [workspace]

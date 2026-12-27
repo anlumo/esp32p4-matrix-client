@@ -3,6 +3,7 @@ name = "p4m-rtc"
 version = "0.1.0"
 edition = "2024"
 description = "Calls with Element Call: who is in them, ringing, media keys"
+license = "AGPL-3.0-only"
 
 [dependencies]
 getrandom = "0.4"

@@ -3,6 +3,7 @@ name = "p4m-sound"
 version = "0.1.0"
 edition = "2024"
 description = "Sound of a call without the hardware: echo cancellation, Opus, jitter buffer"
+license = "AGPL-3.0-only"
 
 [features]
 # Two computer voices, for tests (tools/make_speech.py).

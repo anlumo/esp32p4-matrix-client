@@ -3,6 +3,7 @@ name = "p4m-client"
 version = "0.1.0"
 edition = "2024"
 description = "Matrix client: encryption store, sync, rooms and messages"
+license = "AGPL-3.0-only"
 
 [features]
 # HTTP for the simulator and the tests.

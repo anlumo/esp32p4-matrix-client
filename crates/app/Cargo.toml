@@ -3,6 +3,7 @@ name = "p4m-app"
 version = "0.1.0"
 edition = "2024"
 description = "Connects the Matrix client with the screens; shared by the firmware and the simulator"
+license = "AGPL-3.0-only"
 
 [features]
 # For tests.
