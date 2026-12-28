@@ -52,6 +52,10 @@ without LiveKit, are not supported.
 
 Bluetooth and the JPEG decoder of the chip are not used.
 
+**Charging** needs a proper USB charger, better 2 A than 1 A: the charging chip is set to 1.3 A for the
+battery alone. A laptop is enough for flashing and tests, but with the screen on, the battery slowly ran
+down on it. By the schematic both USB sockets charge; the one for flashing was only tried with the laptop.
+
 For calls, the homeserver needs:
 
 - LiveKit with lk-jwt-service, announced by MSC4143 or in `/.well-known/matrix/client` under
